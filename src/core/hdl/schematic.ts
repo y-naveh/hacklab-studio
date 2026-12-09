@@ -111,21 +111,30 @@ export function resolveSchematicChipSpec(
   return customSpecs[partName] ?? null;
 }
 
-/** Dynamic card sizing so wide chips (Mux8Way16, ALU, DMux8Way, CPU) never overlap pins. */
+export const NODE_HEADER_H = 30;
+export const NODE_PIN_ROW_H = 24;
+export const NODE_PIN_OFFSET_Y = 12;
+
+/** Dynamic card sizing so wide chips (Mux8Way16, ALU, DMux8Way, CPU) never overlap pins or labels. */
 export function getNodeDimensions(spec: SchematicChipSpec | null): { width: number; height: number } {
   const inCount = spec?.inputs.length ?? 2;
   const outCount = spec?.outputs.length ?? 1;
   const maxPins = Math.max(inCount, outCount, 1);
-  const headerH = 30;
-  const pinRowH = 24;
   const bottomPad = 10;
-  const height = Math.max(66, headerH + maxPins * pinRowH + bottomPad);
-  const longestName = Math.max(
-    spec?.name.length ?? 4,
-    ...(spec?.inputs.map((p) => p.name.length + (p.width > 1 ? 4 : 0)) ?? [2]),
+  const height = Math.max(66, NODE_HEADER_H + maxPins * NODE_PIN_ROW_H + bottomPad);
+
+  const longestIn = Math.max(
+    0,
+    ...(spec?.inputs.map((p) => p.name.length + (p.width > 1 ? 4 : 0)) ?? [2])
+  );
+  const longestOut = Math.max(
+    0,
     ...(spec?.outputs.map((p) => p.name.length + (p.width > 1 ? 4 : 0)) ?? [3])
   );
-  const width = Math.max(146, Math.min(220, longestName * 7 + 84));
+  const titleWidth = (spec?.name.length ?? 4) * 7.5 + (spec?.clocked ? 56 : 24);
+  const inBlockWidth = inCount > 0 ? 12 + longestIn * 6.5 + 34 : 12;
+  const outBlockWidth = outCount > 0 ? longestOut * 6.5 + 14 : 12;
+  const width = Math.max(154, Math.min(300, Math.ceil(Math.max(titleWidth, inBlockWidth + 14 + outBlockWidth))));
   return { width, height };
 }
 

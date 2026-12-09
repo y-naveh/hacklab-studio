@@ -7,6 +7,8 @@ import {
   Edit3,
   Layers,
   Network,
+  PanelRightClose,
+  PanelRightOpen,
   Paperclip,
   Play,
   Plus,
@@ -41,6 +43,7 @@ import { HdlResultsPanel } from './HdlResultsPanel';
 import { HdlSandboxPanel } from './HdlSandboxPanel';
 import { HdlSchematicEditor } from './HdlSchematicEditor';
 import { HdlTestStepModal } from './HdlTestStepModal';
+import { ResizableSplitPane, useStoredCollapsed } from '../shared/ResizableSplitPane';
 
 const STORAGE_HDL_CODE = 'hacklab.vanilla.hdl.code';
 const STORAGE_HDL_SUITE = 'hacklab.vanilla.hdl.suite';
@@ -100,6 +103,10 @@ export function HdlWorkbench({
 
   const [testFormat, setTestFormat] = useState<'custom' | 'tst'>('custom');
   const [rightTab, setRightTab] = useState<'tests' | 'results' | 'sandbox'>('tests');
+  const [rightCollapsed, setRightCollapsed] = useStoredCollapsed(
+    'hacklab.studio.hdl.rightCollapsed',
+    false
+  );
   const [editingStep, setEditingStep] = useState<HdlTestStep | null | undefined>(undefined);
   const [importError, setImportError] = useState<string | null>(null);
 
@@ -162,6 +169,7 @@ export function HdlWorkbench({
           setSuite(parsed.suite);
           setTestFormat('custom');
           setRightTab('tests');
+          setRightCollapsed(false);
           setImportError(null);
         } else {
           setImportError(parsed.errors.map((e) => e.message).join(' '));
@@ -170,13 +178,16 @@ export function HdlWorkbench({
         setTstText(drop.content);
         setTestFormat('tst');
         setRightTab('tests');
+        setRightCollapsed(false);
       } else if (drop.kind === 'cmp') {
         setCmpText(drop.content);
         setTestFormat('tst');
         setRightTab('tests');
+        setRightCollapsed(false);
       } else if (drop.kind === 'hack') {
         setRomFiles((prev) => ({ ...prev, [drop.name]: drop.content }));
         setTestFormat('tst');
+        setRightCollapsed(false);
       }
     }
     onConsumeExternalDrops?.();
@@ -228,6 +239,7 @@ export function HdlWorkbench({
   };
 
   const handleRun = async () => {
+    setRightCollapsed(false);
     if (testFormat === 'tst') {
       setSuiteResult(null);
       const res = runHdlTstScript(code, tstText, cmpText, {
@@ -319,10 +331,14 @@ export function HdlWorkbench({
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col lg:flex-row">
-      {/* Left Pane: CodeMirror HDL Editor */}
-      <div className="flex min-h-[320px] flex-1 flex-col border-b border-slate-800 lg:border-r lg:border-b-0">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/70 px-3 py-2">
+    <div className="h-full min-h-0 w-full">
+      <ResizableSplitPane
+        rightCollapsed={rightCollapsed}
+        onToggleRightCollapsed={() => setRightCollapsed((c) => !c)}
+        collapsedLabel="Tests & Sandbox"
+        left={
+          <div className="flex h-full min-h-0 min-w-0 flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/70 px-3 py-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
             <Layers className="h-4 w-4 text-emerald-400" />
             <span>HDL {parsedChip ? `(${parsedChip.name})` : ''}</span>
@@ -420,6 +436,18 @@ export function HdlWorkbench({
               <RotateCcw className="h-3.5 w-3.5" />
               Reset
             </button>
+            <button
+              type="button"
+              onClick={() => setRightCollapsed((c) => !c)}
+              title={rightCollapsed ? 'Show Tests & Sandbox' : 'Hide panel'}
+              className="inline-flex items-center rounded-lg border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 hover:text-slate-100"
+            >
+              {rightCollapsed ? (
+                <PanelRightOpen className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <PanelRightClose className="h-3.5 w-3.5" />
+              )}
+            </button>
           </div>
         </div>
 
@@ -498,56 +526,66 @@ export function HdlWorkbench({
               hdlConfig={hdlEditorConfig}
             />
           )}
-        </div>
-      </div>
-
-      {/* Right Pane: Test Suite / Results / Hardware Sandbox */}
-      <div className="flex min-h-0 flex-1 flex-col bg-slate-950/60">
-        <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/70 px-3 py-1.5">
-          <div className="flex gap-1 text-xs">
-            {(
-              [
-                ['tests', `Tests (${testFormat === 'tst' ? '.tst' : suite.steps.length})`],
-                ['results', 'Results'],
-                ['sandbox', 'Hardware Sandbox'],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setRightTab(id)}
-                className={`rounded-md px-3 py-1.5 font-medium transition ${
-                  rightTab === id
-                    ? 'bg-slate-800 text-slate-100'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+            </div>
           </div>
+        }
+        right={
+          <div className="flex h-full min-h-0 min-w-0 flex-col bg-slate-950/60">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/70 px-3 py-1.5">
+              <div className="flex gap-1 text-xs">
+                {(
+                  [
+                    ['tests', `Tests (${testFormat === 'tst' ? '.tst' : suite.steps.length})`],
+                    ['results', 'Results'],
+                    ['sandbox', 'Hardware Sandbox'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setRightTab(id)}
+                    className={`rounded-md px-3 py-1.5 font-medium transition ${
+                      rightTab === id
+                        ? 'bg-slate-800 text-slate-100'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
 
-          <div className="flex rounded-md border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
-            <button
-              type="button"
-              onClick={() => setTestFormat('custom')}
-              className={`rounded px-2 py-0.5 font-medium ${
-                testFormat === 'custom' ? 'bg-emerald-600 text-white' : 'text-slate-400'
-              }`}
-            >
-              .hdltest / .json
-            </button>
-            <button
-              type="button"
-              onClick={() => setTestFormat('tst')}
-              className={`rounded px-2 py-0.5 font-medium ${
-                testFormat === 'tst' ? 'bg-emerald-600 text-white' : 'text-slate-400'
-              }`}
-            >
-              .tst + .cmp
-            </button>
-          </div>
-        </div>
+              <div className="flex items-center gap-1.5">
+                <div className="flex rounded-md border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setTestFormat('custom')}
+                    className={`rounded px-2 py-0.5 font-medium ${
+                      testFormat === 'custom' ? 'bg-emerald-600 text-white' : 'text-slate-400'
+                    }`}
+                  >
+                    .hdltest / .json
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTestFormat('tst')}
+                    className={`rounded px-2 py-0.5 font-medium ${
+                      testFormat === 'tst' ? 'bg-emerald-600 text-white' : 'text-slate-400'
+                    }`}
+                  >
+                    .tst + .cmp
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRightCollapsed(true)}
+                  title="Hide panel"
+                  className="rounded-md border border-slate-700/80 bg-slate-800/80 p-1 text-slate-400 hover:bg-slate-700 hover:text-slate-100"
+                >
+                  <PanelRightClose className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
 
         {running && progress && (
           <div className="border-b border-slate-800 bg-slate-900 px-3 py-2">
@@ -870,7 +908,9 @@ export function HdlWorkbench({
             />
           )}
         </div>
-      </div>
+          </div>
+        }
+      />
 
       {editingStep !== undefined && (
         <HdlTestStepModal

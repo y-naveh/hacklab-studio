@@ -6,6 +6,8 @@ import {
   Download,
   Lightbulb,
   Network,
+  PanelRightClose,
+  PanelRightOpen,
   Play,
   RotateCcw,
   Square,
@@ -34,6 +36,7 @@ import { HdlResultsPanel } from '../hdl/HdlResultsPanel';
 import { HdlSandboxPanel } from '../hdl/HdlSandboxPanel';
 import { HdlSchematicEditor, HdlSchematicHandle } from '../hdl/HdlSchematicEditor';
 import { MedalBadge } from '../shared/MedalBadge';
+import { ResizableSplitPane, useStoredCollapsed } from '../shared/ResizableSplitPane';
 
 interface StoryHdlWorkspaceProps {
   pack: HackLabDevPack;
@@ -63,6 +66,10 @@ export function StoryHdlWorkspace({
   const [schematicGraph, setSchematicGraph] = useState<SchematicGraph | null>(null);
   const [schematicErrorBanner, setSchematicErrorBanner] = useState<string | null>(null);
   const [rightTab, setRightTab] = useState<'brief' | 'results' | 'sandbox'>('brief');
+  const [rightCollapsed, setRightCollapsed] = useStoredCollapsed(
+    'hacklab.studio.storyHdl.rightCollapsed',
+    false
+  );
   const [revealedHints, setRevealedHints] = useState(0);
   const [result, setResult] = useState<HdlTestRunResult | null>(null);
   const [running, setRunning] = useState(false);
@@ -148,6 +155,7 @@ export function StoryHdlWorkspace({
   };
 
   const handleRun = async () => {
+    setRightCollapsed(false);
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -286,13 +294,29 @@ export function StoryHdlWorkspace({
           >
             <RotateCcw className="h-3.5 w-3.5" /> Reset
           </button>
+          <button
+            type="button"
+            onClick={() => setRightCollapsed((c) => !c)}
+            title={rightCollapsed ? 'Show Spec & Results' : 'Hide panel'}
+            className="inline-flex items-center rounded-lg border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 hover:text-slate-100"
+          >
+            {rightCollapsed ? (
+              <PanelRightOpen className="h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <PanelRightClose className="h-3.5 w-3.5" />
+            )}
+          </button>
         </div>
       </div>
 
       {/* Split IDE */}
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        {/* Left: Allowed Parts Palette + Editor (Code / Schematic) */}
-        <div className="flex min-h-[320px] flex-1 flex-col border-b border-slate-800 lg:border-r lg:border-b-0">
+      <div className="min-h-0 flex-1">
+        <ResizableSplitPane
+          rightCollapsed={rightCollapsed}
+          onToggleRightCollapsed={() => setRightCollapsed((c) => !c)}
+          collapsedLabel="Spec & Results"
+          left={
+            <div className="flex h-full min-h-0 min-w-0 flex-col">
           <div className="border-b border-slate-800 bg-slate-900/50 px-3 py-2">
             <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
               <div className="flex items-center gap-2">
@@ -375,6 +399,7 @@ export function StoryHdlWorkspace({
           <div className="min-h-0 flex-1">
             {editorView === 'schematic' && schematicGraph ? (
               <HdlSchematicEditor
+                key={level.id}
                 ref={schematicRef}
                 graph={schematicGraph}
                 onGraphEdit={(nextGraph, nextHdl) => {
@@ -407,34 +432,44 @@ export function StoryHdlWorkspace({
                 fontSize={fontSize}
                 hdlConfig={hdlConfig}
               />
-            )}
+              )}
+            </div>
           </div>
-        </div>
-
-        {/* Right: Brief / Results / Sandbox */}
-        <div className="flex min-h-0 flex-1 flex-col bg-slate-950/60">
-          <div className="flex gap-1 border-b border-slate-800 bg-slate-900/70 px-3 py-1.5 text-xs">
-            {(
-              [
-                ['brief', 'Specification'],
-                ['results', `Test Results (${level.tests.length})`],
-                ['sandbox', 'Hardware Sandbox'],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setRightTab(id)}
-                className={`rounded-md px-3 py-1.5 font-medium transition ${
-                  rightTab === id
-                    ? 'bg-slate-800 text-slate-100'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          }
+          right={
+            <div className="flex h-full min-h-0 min-w-0 flex-col bg-slate-950/60">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/70 px-3 py-1.5 text-xs">
+                <div className="flex gap-1">
+                  {(
+                    [
+                      ['brief', 'Specification'],
+                      ['results', `Test Results (${level.tests.length})`],
+                      ['sandbox', 'Hardware Sandbox'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setRightTab(id)}
+                      className={`rounded-md px-3 py-1.5 font-medium transition ${
+                        rightTab === id
+                          ? 'bg-slate-800 text-slate-100'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRightCollapsed(true)}
+                  title="Hide panel"
+                  className="rounded-md border border-slate-700/80 bg-slate-800/80 p-1 text-slate-400 hover:bg-slate-700 hover:text-slate-100"
+                >
+                  <PanelRightClose className="h-3.5 w-3.5" />
+                </button>
+              </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto">
             {rightTab === 'brief' && (
@@ -533,7 +568,9 @@ export function StoryHdlWorkspace({
               />
             )}
           </div>
-        </div>
+            </div>
+          }
+        />
       </div>
     </div>
   );

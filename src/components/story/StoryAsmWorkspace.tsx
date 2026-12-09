@@ -4,6 +4,8 @@ import {
   ChevronRight,
   Download,
   Lightbulb,
+  PanelRightClose,
+  PanelRightOpen,
   Play,
   RotateCcw,
   Square,
@@ -25,6 +27,7 @@ import { CodeEditor } from '../../editor/CodeEditor';
 import { AsmDebuggerPanel } from '../asm/AsmDebuggerPanel';
 import { AsmResultsPanel } from '../asm/AsmResultsPanel';
 import { MedalBadge } from '../shared/MedalBadge';
+import { ResizableSplitPane, useStoredCollapsed } from '../shared/ResizableSplitPane';
 
 interface StoryAsmWorkspaceProps {
   pack: HackLabDevPack;
@@ -51,6 +54,10 @@ export function StoryAsmWorkspace({
 }: StoryAsmWorkspaceProps) {
   const [code, setCode] = useState<string>(() => progress?.code ?? level.starterCode);
   const [rightTab, setRightTab] = useState<'brief' | 'results' | 'debugger'>('brief');
+  const [rightCollapsed, setRightCollapsed] = useStoredCollapsed(
+    'hacklab.studio.storyAsm.rightCollapsed',
+    false
+  );
   const [revealedHints, setRevealedHints] = useState(0);
   const [assemblyErrors, setAssemblyErrors] = useState<AssemblyError[]>([]);
   const [suiteResult, setSuiteResult] = useState<SuiteRunResult | null>(null);
@@ -87,6 +94,7 @@ export function StoryAsmWorkspace({
   };
 
   const handleRun = async () => {
+    setRightCollapsed(false);
     const asm = assemble(code);
     if (!asm.ok) {
       setAssemblyErrors(asm.errors);
@@ -241,13 +249,29 @@ export function StoryAsmWorkspace({
           >
             <RotateCcw className="h-3.5 w-3.5" /> Reset
           </button>
+          <button
+            type="button"
+            onClick={() => setRightCollapsed((c) => !c)}
+            title={rightCollapsed ? 'Show Spec & Results' : 'Hide panel'}
+            className="inline-flex items-center rounded-lg border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 hover:text-slate-100"
+          >
+            {rightCollapsed ? (
+              <PanelRightOpen className="h-3.5 w-3.5 text-sky-400" />
+            ) : (
+              <PanelRightClose className="h-3.5 w-3.5" />
+            )}
+          </button>
         </div>
       </div>
 
       {/* Split IDE */}
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        {/* Left: Target Summary + Code Editor */}
-        <div className="flex min-h-[320px] flex-1 flex-col border-b border-slate-800 lg:border-r lg:border-b-0">
+      <div className="min-h-0 flex-1">
+        <ResizableSplitPane
+          rightCollapsed={rightCollapsed}
+          onToggleRightCollapsed={() => setRightCollapsed((c) => !c)}
+          collapsedLabel="Spec & Results"
+          left={
+            <div className="flex h-full min-h-0 min-w-0 flex-col">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/50 px-3 py-1.5 font-mono-code text-[11px] text-slate-400">
             <span>
               Size target: ≤{level.targets.optimalSize} (par {level.targets.parSize})
@@ -266,33 +290,43 @@ export function StoryAsmWorkspace({
               activePcLine={rightTab === 'debugger' ? activePcLine : null}
               fontSize={fontSize}
             />
+            </div>
           </div>
-        </div>
-
-        {/* Right: Brief / Results / Live Debugger */}
-        <div className="flex min-h-0 flex-1 flex-col bg-slate-950/60">
-          <div className="flex gap-1 border-b border-slate-800 bg-slate-900/70 px-3 py-1.5 text-xs">
-            {(
-              [
-                ['brief', 'Specification'],
-                ['results', `Test Results (${level.tests.length})`],
-                ['debugger', 'Debugger & Screen'],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setRightTab(id)}
-                className={`rounded-md px-3 py-1.5 font-medium transition ${
-                  rightTab === id
-                    ? 'bg-slate-800 text-slate-100'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          }
+          right={
+            <div className="flex h-full min-h-0 min-w-0 flex-col bg-slate-950/60">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/70 px-3 py-1.5 text-xs">
+                <div className="flex gap-1">
+                  {(
+                    [
+                      ['brief', 'Specification'],
+                      ['results', `Test Results (${level.tests.length})`],
+                      ['debugger', 'Debugger & Screen'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setRightTab(id)}
+                      className={`rounded-md px-3 py-1.5 font-medium transition ${
+                        rightTab === id
+                          ? 'bg-slate-800 text-slate-100'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRightCollapsed(true)}
+                  title="Hide panel"
+                  className="rounded-md border border-slate-700/80 bg-slate-800/80 p-1 text-slate-400 hover:bg-slate-700 hover:text-slate-100"
+                >
+                  <PanelRightClose className="h-3.5 w-3.5" />
+                </button>
+              </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto">
             {rightTab === 'brief' && (
@@ -394,7 +428,9 @@ export function StoryAsmWorkspace({
               />
             )}
           </div>
-        </div>
+            </div>
+          }
+        />
       </div>
     </div>
   );

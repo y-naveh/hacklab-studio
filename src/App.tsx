@@ -39,6 +39,17 @@ function loadSettings(): StudioSettings {
   return { fontSize: 13, numberFormat: 'dec', progressiveLock: false };
 }
 
+function resolveAvailableDomain(
+  current: 'hdl' | 'asm',
+  pack: HackLabDevPack
+): 'hdl' | 'asm' {
+  const hasHdl = Boolean(pack.hdl && pack.hdl.levels.length > 0);
+  const hasAsm = Boolean(pack.asm && pack.asm.levels.length > 0);
+  if (current === 'hdl' && !hasHdl && hasAsm) return 'asm';
+  if (current === 'asm' && !hasAsm && hasHdl) return 'hdl';
+  return current;
+}
+
 export function App() {
   const [editorDomain, setEditorDomain] = useState<'hdl' | 'asm'>('hdl');
   const [appMode, setAppMode] = useState<'workbench' | 'pack'>('workbench');
@@ -79,6 +90,11 @@ export function App() {
         setLoadedPack(state.pack);
         setHdlProgress(state.hdlProgress);
         setAsmProgress(state.asmProgress);
+        if (state.pack) {
+          const storedPack = state.pack;
+          setAppMode('pack');
+          setEditorDomain((prev) => resolveAvailableDomain(prev, storedPack));
+        }
       })
       .catch(() => {
         // IndexedDB unavailable; stay in clean vanilla mode
@@ -98,6 +114,9 @@ export function App() {
     }
     const merged = await importAndMergePack(validated.pack);
     setLoadedPack(merged);
+    setAppMode('pack');
+    setEditorDomain((prev) => resolveAvailableDomain(prev, merged));
+    setShowSettings(false);
     setPackNotice(
       `Loaded "${merged.ui.modeLabel}" (${merged.hdl?.levels.length ?? 0} HDL, ${merged.asm?.levels.length ?? 0} ASM levels) locally in IndexedDB.`
     );
@@ -156,9 +175,7 @@ export function App() {
     for (const df of devFiles) {
       const bytes = new Uint8Array(await df.arrayBuffer());
       const ok = await handleImportPackBytes(bytes);
-      if (ok) {
-        setAppMode('pack');
-      } else {
+      if (!ok) {
         setShowSettings(true);
       }
     }
@@ -213,7 +230,7 @@ export function App() {
           const parsed = JSON.parse(content) as Record<string, unknown>;
           if (parsed.format === 'hacklab-dev-pack') {
             const ok = await handleImportPackBytes(new TextEncoder().encode(content));
-            if (ok) setAppMode('pack');
+            if (!ok) setShowSettings(true);
             continue;
           }
           if (Array.isArray(parsed.steps) || typeof parsed.chipName === 'string') {

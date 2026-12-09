@@ -5,6 +5,8 @@ import {
   Download,
   Edit3,
   FileCode2,
+  PanelRightClose,
+  PanelRightOpen,
   Play,
   Plus,
   RotateCcw,
@@ -42,6 +44,7 @@ import { CodeEditor } from '../../editor/CodeEditor';
 import { AsmDebuggerPanel } from './AsmDebuggerPanel';
 import { AsmResultsPanel } from './AsmResultsPanel';
 import { AsmTestCaseModal } from './AsmTestCaseModal';
+import { ResizableSplitPane, useStoredCollapsed } from '../shared/ResizableSplitPane';
 
 const STORAGE_ASM_CODE = 'hacklab.vanilla.asm.code';
 const STORAGE_ASM_SUITE = 'hacklab.vanilla.asm.suite';
@@ -96,6 +99,10 @@ export function AsmWorkbench({
 
   const [testFormat, setTestFormat] = useState<'custom' | 'tst'>('custom');
   const [rightTab, setRightTab] = useState<'tests' | 'results' | 'debugger'>('tests');
+  const [rightCollapsed, setRightCollapsed] = useStoredCollapsed(
+    'hacklab.studio.asm.rightCollapsed',
+    false
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [editingTest, setEditingTest] = useState<TestCase | null | undefined>(undefined);
   const [importError, setImportError] = useState<string | null>(null);
@@ -151,6 +158,7 @@ export function AsmWorkbench({
           setSuite(parsed.suite);
           setTestFormat('custom');
           setRightTab('tests');
+          setRightCollapsed(false);
           setImportError(null);
         } else {
           setImportError(parsed.errors.map((e) => e.message).join(' '));
@@ -159,16 +167,19 @@ export function AsmWorkbench({
         setTstText(drop.content);
         setTestFormat('tst');
         setRightTab('tests');
+        setRightCollapsed(false);
       } else if (drop.kind === 'cmp') {
         setCmpText(drop.content);
         setTestFormat('tst');
         setRightTab('tests');
+        setRightCollapsed(false);
       }
     }
     onConsumeExternalDrops?.();
   }, [externalDrops, onConsumeExternalDrops]);
 
   const handleRun = async () => {
+    setRightCollapsed(false);
     const asm = assemble(code);
     if (!asm.ok) {
       setAssemblyErrors(asm.errors);
@@ -271,10 +282,14 @@ export function AsmWorkbench({
   );
 
   return (
-    <div className="flex h-full min-h-0 flex-col lg:flex-row">
-      {/* Left Pane: CodeMirror ASM Editor */}
-      <div className="flex min-h-[320px] flex-1 flex-col border-b border-slate-800 lg:border-r lg:border-b-0">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/70 px-3 py-2">
+    <div className="h-full min-h-0 w-full">
+      <ResizableSplitPane
+        rightCollapsed={rightCollapsed}
+        onToggleRightCollapsed={() => setRightCollapsed((c) => !c)}
+        collapsedLabel="Tests & Debugger"
+        left={
+          <div className="flex h-full min-h-0 min-w-0 flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/70 px-3 py-2">
           <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
             <FileCode2 className="h-4 w-4 text-sky-400" />
             <span>ASM Editor</span>
@@ -317,6 +332,18 @@ export function AsmWorkbench({
               <RotateCcw className="h-3.5 w-3.5" />
               Reset
             </button>
+            <button
+              type="button"
+              onClick={() => setRightCollapsed((c) => !c)}
+              title={rightCollapsed ? 'Show Tests & Debugger' : 'Hide panel'}
+              className="inline-flex items-center rounded-lg border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 hover:text-slate-100"
+            >
+              {rightCollapsed ? (
+                <PanelRightOpen className="h-3.5 w-3.5 text-sky-400" />
+              ) : (
+                <PanelRightClose className="h-3.5 w-3.5" />
+              )}
+            </button>
           </div>
         </div>
 
@@ -329,56 +356,66 @@ export function AsmWorkbench({
             activePcLine={rightTab === 'debugger' ? activePcLine : null}
             fontSize={fontSize}
           />
-        </div>
-      </div>
-
-      {/* Right Pane: Test Suite / Results / Live Debugger */}
-      <div className="flex min-h-0 flex-1 flex-col bg-slate-950/60">
-        <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/70 px-3 py-1.5">
-          <div className="flex gap-1 text-xs">
-            {(
-              [
-                ['tests', `Tests (${testFormat === 'tst' ? '.tst' : suite.tests.length})`],
-                ['results', 'Results'],
-                ['debugger', 'Debugger & Screen'],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setRightTab(id)}
-                className={`rounded-md px-3 py-1.5 font-medium transition ${
-                  rightTab === id
-                    ? 'bg-slate-800 text-slate-100'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+            </div>
           </div>
+        }
+        right={
+          <div className="flex h-full min-h-0 min-w-0 flex-col bg-slate-950/60">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/70 px-3 py-1.5">
+              <div className="flex gap-1 text-xs">
+                {(
+                  [
+                    ['tests', `Tests (${testFormat === 'tst' ? '.tst' : suite.tests.length})`],
+                    ['results', 'Results'],
+                    ['debugger', 'Debugger & Screen'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setRightTab(id)}
+                    className={`rounded-md px-3 py-1.5 font-medium transition ${
+                      rightTab === id
+                        ? 'bg-slate-800 text-slate-100'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
 
-          <div className="flex rounded-md border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
-            <button
-              type="button"
-              onClick={() => setTestFormat('custom')}
-              className={`rounded px-2 py-0.5 font-medium ${
-                testFormat === 'custom' ? 'bg-sky-600 text-white' : 'text-slate-400'
-              }`}
-            >
-              .hacktest / .json
-            </button>
-            <button
-              type="button"
-              onClick={() => setTestFormat('tst')}
-              className={`rounded px-2 py-0.5 font-medium ${
-                testFormat === 'tst' ? 'bg-sky-600 text-white' : 'text-slate-400'
-              }`}
-            >
-              .tst + .cmp
-            </button>
-          </div>
-        </div>
+              <div className="flex items-center gap-1.5">
+                <div className="flex rounded-md border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setTestFormat('custom')}
+                    className={`rounded px-2 py-0.5 font-medium ${
+                      testFormat === 'custom' ? 'bg-sky-600 text-white' : 'text-slate-400'
+                    }`}
+                  >
+                    .hacktest / .json
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTestFormat('tst')}
+                    className={`rounded px-2 py-0.5 font-medium ${
+                      testFormat === 'tst' ? 'bg-sky-600 text-white' : 'text-slate-400'
+                    }`}
+                  >
+                    .tst + .cmp
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRightCollapsed(true)}
+                  title="Hide panel"
+                  className="rounded-md border border-slate-700/80 bg-slate-800/80 p-1 text-slate-400 hover:bg-slate-700 hover:text-slate-100"
+                >
+                  <PanelRightClose className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
 
         {/* Live Progress Bar for Large Suites */}
         {running && progress && (
@@ -658,7 +695,9 @@ export function AsmWorkbench({
             <AsmDebuggerPanel source={code} onActivePcLineChange={setActivePcLine} />
           )}
         </div>
-      </div>
+          </div>
+        }
+      />
 
       {editingTest !== undefined && (
         <AsmTestCaseModal
