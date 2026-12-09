@@ -125,11 +125,11 @@ export function resolveSchematicChipSpec(
   return customSpecs[partName] ?? null;
 }
 
-export const NODE_HEADER_H = 30;
-export const NODE_PIN_ROW_H = 26;
-export const NODE_PIN_OFFSET_Y = 13;
+export const NODE_HEADER_H = 34;
+export const NODE_PIN_ROW_H = 28;
+export const NODE_PIN_OFFSET_Y = 14;
 
-export const TERMINAL_HEIGHT = 28;
+export const TERMINAL_HEIGHT = 34;
 export const TERMINAL_ROW_GAP = 14;
 export const TERMINAL_IN_X = 24;
 export const TERMINAL_TOP_Y = 56;
@@ -137,7 +137,7 @@ export const TERMINAL_TOP_Y = 56;
 /** Deterministic terminal pill sizing for draggable Chip IN / OUT pins. */
 export function getTerminalDimensions(pin: PinDef): { width: number; height: number } {
   const labelLen = pin.name.length + (pin.width > 1 ? 4 : 0);
-  const width = Math.max(144, Math.min(244, Math.ceil(labelLen * 6.8 + 96)));
+  const width = Math.max(164, Math.min(276, Math.ceil(labelLen * 8.1 + 110)));
   return { width, height: TERMINAL_HEIGHT };
 }
 
@@ -154,7 +154,7 @@ export function getNodeDimensions(spec: SchematicChipSpec | null): { width: numb
   const outCount = spec?.outputs.length ?? 1;
   const maxPins = Math.max(inCount, outCount, 1);
   const bottomPad = 12;
-  const height = Math.max(70, NODE_HEADER_H + maxPins * NODE_PIN_ROW_H + bottomPad);
+  const height = Math.max(78, NODE_HEADER_H + maxPins * NODE_PIN_ROW_H + bottomPad);
 
   const longestIn = Math.max(
     0,
@@ -164,10 +164,13 @@ export function getNodeDimensions(spec: SchematicChipSpec | null): { width: numb
     0,
     ...(spec?.outputs.map((p) => p.name.length + (p.width > 1 ? 4 : 0)) ?? [3])
   );
-  const titleWidth = (spec?.name.length ?? 4) * 7.5 + (spec?.clocked ? 56 : 28);
-  const inBlockWidth = inCount > 0 ? 16 + longestIn * 6.5 + 36 : 16;
-  const outBlockWidth = outCount > 0 ? longestOut * 6.5 + 18 : 16;
-  const width = Math.max(166, Math.min(312, Math.ceil(Math.max(titleWidth, inBlockWidth + 16 + outBlockWidth))));
+  const titleWidth = (spec?.name.length ?? 4) * 8.6 + (spec?.clocked ? 64 : 34);
+  const inBlockWidth = inCount > 0 ? 18 + longestIn * 7.5 + 40 : 18;
+  const outBlockWidth = outCount > 0 ? longestOut * 7.5 + 22 : 18;
+  const width = Math.max(
+    186,
+    Math.min(368, Math.ceil(Math.max(titleWidth, inBlockWidth + 20 + outBlockWidth)))
+  );
   return { width, height };
 }
 

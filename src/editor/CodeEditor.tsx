@@ -1,8 +1,15 @@
 import { autocompletion, completionKeymap } from '@codemirror/autocomplete';
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentWithTab,
+  redo,
+  undo,
+} from '@codemirror/commands';
 import { bracketMatching, indentOnInput } from '@codemirror/language';
 import { lintGutter } from '@codemirror/lint';
-import { Compartment, EditorState } from '@codemirror/state';
+import { Compartment, EditorState, Prec } from '@codemirror/state';
 import { EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from '@codemirror/view';
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import {
@@ -233,6 +240,33 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
       },
     ]);
 
+    const undoRedoKeymap = Prec.high(
+      keymap.of([
+        { key: 'Mod-z', run: undo },
+        { key: 'Mod-Shift-z', run: redo },
+        { key: 'Mod-y', run: redo },
+      ])
+    );
+
+    // Non-Latin (e.g. Hebrew) keyboard layout fallback + Linux/Windows Ctrl+Shift+Z guard
+    const layoutSafeHistoryHandler = EditorView.domEventHandlers({
+      keydown(e, view) {
+        if (!(e.ctrlKey || e.metaKey) || e.altKey) return false;
+        if (e.code === 'KeyZ' && (e.key.toLowerCase() !== 'z' || e.shiftKey)) {
+          e.preventDefault();
+          if (e.shiftKey) redo(view);
+          else undo(view);
+          return true;
+        }
+        if (e.code === 'KeyY' && !e.shiftKey && e.key.toLowerCase() !== 'y') {
+          e.preventDefault();
+          redo(view);
+          return true;
+        }
+        return false;
+      },
+    });
+
     const state = EditorState.create({
       doc: value,
       extensions: [
@@ -253,6 +287,8 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
         indentOnInput(),
         lintGutter(),
         runKeymap,
+        undoRedoKeymap,
+        layoutSafeHistoryHandler,
         autocompleteComp.current.of(buildAutocompleteExtension()),
         keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
         themeComp.current.of(buildEditorTheme(fontSize)),

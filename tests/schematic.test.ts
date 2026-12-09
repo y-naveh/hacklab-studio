@@ -7,8 +7,11 @@ import {
   extractGraphPinPositions,
   extractSchematicClipboard,
   getEdgeSignalNetKey,
+  getNodeDimensions,
+  getTerminalDimensions,
   hdlToSchematic,
   pasteSchematicClipboard,
+  resolveSchematicChipSpec,
   SchematicGraph,
   schematicToHdl,
 } from '../src/core/hdl/schematic';
@@ -465,6 +468,28 @@ describe('Bidirectional HDL <-> Schematic Compiler', () => {
     const pastedHdl = schematicToHdl(pasted.graph);
     const recompiled = compileHDL(pastedHdl);
     expect(recompiled.ok).toBe(true);
+
+    // Consecutive second paste offsets cleanly and keeps unique IDs and valid HDL
+    const pasted2 = pasteSchematicClipboard(pasted.graph, clip!, {
+      offsetX: 64,
+      offsetY: 64,
+      snapGrid: 16,
+    });
+    expect(pasted2.ok).toBe(true);
+    if (pasted2.ok) {
+      expect(pasted2.graph.nodes).toHaveLength(6);
+      expect(new Set(pasted2.graph.nodes.map((n) => n.id)).size).toBe(6);
+      expect(compileHDL(schematicToHdl(pasted2.graph)).ok).toBe(true);
+    }
+
+    // Verify enlarged typography card sizing provides generous room on wide chips (ALU, CPU, Mux8Way16)
+    for (const partName of ['ALU', 'CPU', 'Mux8Way16'] as const) {
+      const spec = resolveSchematicChipSpec(partName, {});
+      const dims = getNodeDimensions(spec);
+      expect(dims.width).toBeGreaterThanOrEqual(186);
+      expect(dims.height).toBeGreaterThanOrEqual(34 + Math.max(spec!.inputs.length, spec!.outputs.length) * 28);
+    }
+    expect(getTerminalDimensions({ name: 'instruction', width: 16 }).width).toBeGreaterThanOrEqual(220);
   });
 
   it('runs Jump to First Fail cleanly: stops at the first failing step or reports all passed', () => {
