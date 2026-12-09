@@ -15,12 +15,13 @@ HackLab Studio is a unified client-side browser IDE with a collapsible, resizabl
   - Dual test runner supporting standard hardware `.tst` + `.cmp` scripts (plus optional `.hack` binary ROM loading) and custom declarative `.hdltest` / `.json` suites
   - Custom `.hdl` workspace dependency files and context-aware autocomplete
 - **ASM Workbench & 16-Bit CPU Debugger / Test Runner**
-  - Exact two-pass 16-bit assembler (28 ALU comp codes, 7 dest codes, 7 jump codes) with line-numbered diagnostics
+  - Exact two-pass 16-bit assembler (28 ALU comp codes, 7 dest codes, 7 jump codes) with line-numbered diagnostics and context-aware autocomplete (predefined symbols, file `(LABEL)`s, sequential `RAM 16+` variables, and `dest`/`comp`/`jump` mnemonics)
   - 16-bit CPU emulator (`Int16Array(24577)` RAM, `Uint16Array` ROM, 512x256 screen canvas, interactive keyboard)
   - Live step-by-step debugger featuring `addr(var)` variable watch pills, ROM table & editor-gutter breakpoints, live execution trace (last/next instruction with changed-register highlights), RAM/ROM inspectors, and one-click test-case loading (including multi-phase I/O stepping)
   - Dual test runner supporting standard `.tst` + `.cmp` CPU scripts and custom `.hacktest` / `.json` suites (Halt Loop, Single-Phase Timed Run, Multi-Phase Continuous I/O, array & RAM range shorthands)
   - 0–100 Efficiency Grader (Calibrated target mode + Automatic static/dynamic analyzer)
-- **Local-Only External Pack Support (`.dev`) & Progress Backup**
+- **Built-In Quick-Reference Cheat Sheets & Local Pack Support (`.dev`)**
+  - Built-in context-aware HDL & ASM quick-reference cheat sheets (HDL syntax, schematic/live-sim controls, full ASM `dest`/`comp`/`jump` mnemonics, predefined symbols, `RAM 16+` variable allocation, and one-click vanilla demos)
   - Optionally import declarative `.dev` curriculum packs locally in Settings or via drag-and-drop; supports the compact binary `HLDEV1` (gzip+XOR) container as well as plain JSON fallback, stored strictly in browser `IndexedDB` with zero network uploads
   - Export and restore local progress as JSON (`Merge` or `Replace` mode) directly from Settings
 

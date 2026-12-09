@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { assemble, COMP_TABLE, DEST_TABLE, JUMP_TABLE } from '../src/core/asm/assembler';
+import { getAsmCompletions } from '../src/core/asm/asmAutocomplete';
 import { HackCPU } from '../src/core/asm/cpu';
 import { runTestSuite, runTestSuiteAsync } from '../src/core/asm/runner';
 import {
@@ -364,5 +365,112 @@ describe('ASM Standard .tst + .cmp Runner', () => {
     expect(res.rows[0].passed).toBe(false);
     expect(res.rows[0].cells[1].passed).toBe(false);
     expect(res.efficiency).toBeNull();
+  });
+});
+
+describe('ASM Context-Aware Autocomplete', () => {
+  it('suggests declared labels, RAM 16+ file variables, and predefined symbols after @', () => {
+    const doc = [
+      '@counter',
+      'M=0',
+      '@ptr',
+      'M=0',
+      '(LOOP)',
+      '@',
+      '(END)',
+      '@END',
+      '0;JMP',
+    ].join('\n');
+    const cursorOffset = doc.indexOf('@\n') + 1;
+    const res = getAsmCompletions({ docText: doc, cursorOffset });
+
+    expect(res.from).toBe(cursorOffset);
+    const byLabel = new Map(res.items.map((item) => [item.label, item]));
+
+    // Declared labels
+    expect(byLabel.get('LOOP')?.detail).toBe('label');
+    expect(byLabel.get('END')?.detail).toBe('label');
+
+    // File variables sequentially allocated starting at RAM 16
+    expect(byLabel.get('counter')?.detail).toBe('var · RAM 16');
+    expect(byLabel.get('ptr')?.detail).toBe('var · RAM 17');
+
+    // Predefined symbols
+    expect(byLabel.get('R0')?.detail).toBe('RAM 0');
+    expect(byLabel.get('R15')?.detail).toBe('RAM 15');
+    expect(byLabel.get('SP')?.detail).toBe('RAM 0');
+    expect(byLabel.get('LCL')?.detail).toBe('RAM 1');
+    expect(byLabel.get('ARG')?.detail).toBe('RAM 2');
+    expect(byLabel.get('THIS')?.detail).toBe('RAM 3');
+    expect(byLabel.get('THAT')?.detail).toBe('RAM 4');
+    expect(byLabel.get('SCREEN')?.detail).toBe('16384');
+    expect(byLabel.get('KBD')?.detail).toBe('24576');
+
+    // Filtered prefix on @co does not treat current half-typed line as a new variable
+    const partialDoc = ['@counter', 'M=0', '@co'].join('\n');
+    const partialRes = getAsmCompletions({
+      docText: partialDoc,
+      cursorOffset: partialDoc.length,
+    });
+    expect(partialRes.items.map((i) => i.label)).toEqual(['counter']);
+    expect(partialRes.items[0].detail).toBe('var · RAM 16');
+  });
+
+  it('suppresses autocomplete on numeric @literals, inside // comments, and inside (LABEL) declarations', () => {
+    const numeric1 = '@123';
+    expect(getAsmCompletions({ docText: numeric1, cursorOffset: numeric1.length }).items).toEqual([]);
+
+    const numeric2 = '@16384';
+    expect(
+      getAsmCompletions({ docText: numeric2, cursorOffset: numeric2.length, explicit: true }).items
+    ).toEqual([]);
+
+    const commentDoc = '// @R0 D=M;JMP';
+    expect(getAsmCompletions({ docText: commentDoc, cursorOffset: commentDoc.length }).items).toEqual(
+      []
+    );
+    expect(getAsmCompletions({ docText: '// @', cursorOffset: 4, explicit: true }).items).toEqual([]);
+
+    const labelDecl = '(LO';
+    expect(getAsmCompletions({ docText: labelDecl, cursorOffset: labelDecl.length }).items).toEqual([]);
+
+    const blankLine = '   ';
+    expect(getAsmCompletions({ docText: blankLine, cursorOffset: blankLine.length }).items).toEqual([]);
+  });
+
+  it('suggests all 7 jump mnemonics after ;', () => {
+    const doc = 'D;';
+    const res = getAsmCompletions({ docText: doc, cursorOffset: doc.length });
+    expect(res.from).toBe(2);
+    expect(res.items.map((i) => i.label).sort()).toEqual(
+      ['JEQ', 'JGE', 'JGT', 'JLE', 'JLT', 'JMP', 'JNE']
+    );
+    expect(res.items.find((i) => i.label === 'JMP')?.detail).toBe('unconditional');
+
+    const filtered = getAsmCompletions({ docText: '0;JG', cursorOffset: 4 });
+    expect(filtered.items.map((i) => i.label).sort()).toEqual(['JGE', 'JGT']);
+  });
+
+  it('suggests all 28 valid comp expressions after = and filters by prefix', () => {
+    const doc = 'D=';
+    const res = getAsmCompletions({ docText: doc, cursorOffset: doc.length });
+    expect(res.from).toBe(2);
+    const labels = res.items.map((i) => i.label).sort();
+    expect(labels).toEqual(Object.keys(COMP_TABLE).sort());
+
+    const filtered = getAsmCompletions({ docText: 'M=D+', cursorOffset: 4 });
+    expect(filtered.from).toBe(2);
+    expect(filtered.items.map((i) => i.label).sort()).toEqual(['D+1', 'D+A', 'D+M']);
+  });
+
+  it('suggests dest= prefixes and jump idioms at the start of a C-instruction', () => {
+    const resD = getAsmCompletions({ docText: 'D', cursorOffset: 1 });
+    const dLabels = resD.items.map((i) => i.label);
+    expect(dLabels).toContain('D=');
+    expect(dLabels).toContain('D;JEQ');
+    expect(dLabels).toContain('D;JGT');
+
+    const resAM = getAsmCompletions({ docText: 'AM', cursorOffset: 2 });
+    expect(resAM.items.map((i) => i.label).sort()).toEqual(['AM=', 'AMD=']);
   });
 });

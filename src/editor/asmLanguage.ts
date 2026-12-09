@@ -1,9 +1,11 @@
+import { CompletionContext, CompletionResult } from '@codemirror/autocomplete';
 import { HighlightStyle, StreamLanguage, syntaxHighlighting } from '@codemirror/language';
 import { Diagnostic as CmDiagnostic, linter } from '@codemirror/lint';
 import { RangeSet, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
 import { Decoration, DecorationSet, EditorView, gutter, GutterMarker } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
 import { assemble, JUMP_TABLE, PREDEFINED_SYMBOLS } from '../core/asm/assembler';
+import { getAsmCompletions } from '../core/asm/asmAutocomplete';
 
 export const asmStreamLanguage = StreamLanguage.define({
   token(stream) {
@@ -142,6 +144,34 @@ export function createAsmBreakpointGutter(onToggleRef: {
       },
     }),
   ];
+}
+
+export function createAsmAutocompleteSource() {
+  return (context: CompletionContext): CompletionResult | null => {
+    const docText = context.state.doc.toString();
+    const res = getAsmCompletions({
+      docText,
+      cursorOffset: context.pos,
+      explicit: context.explicit,
+    });
+    if (res.items.length === 0) return null;
+    if (!context.explicit && res.from === context.pos) {
+      const prevChar = context.pos > 0 ? docText[context.pos - 1] : '';
+      if (prevChar !== '@' && prevChar !== '=' && prevChar !== ';') {
+        return null;
+      }
+    }
+    return {
+      from: res.from,
+      options: res.items.map((item) => ({
+        label: item.label,
+        apply: item.apply,
+        detail: item.detail,
+        type: item.type,
+        boost: item.boost,
+      })),
+    };
+  };
 }
 
 export function createAsmLinter() {

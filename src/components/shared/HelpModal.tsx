@@ -193,14 +193,135 @@ set a 1, set b 1, eval, output;`}
                 </button>
               </div>
 
-              <section className="space-y-2">
+              <section className="space-y-3">
                 <h3 className="text-sm font-semibold text-slate-100">
-                  16-Bit Assembly Instruction Set &amp; Termination Rule
+                  Hack ASM Quick Reference
                 </h3>
-                <div className="grid gap-3 md:grid-cols-2">
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
+
+                {/* Instruction Syntax */}
+                <div className="grid gap-2.5 md:grid-cols-3 text-xs">
+                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                    <div className="mb-1 font-semibold text-sky-300">A-Instruction</div>
+                    <code className="font-mono-code text-amber-300">@value</code>
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      Loads a 15-bit constant or symbol address into register{' '}
+                      <code className="font-mono-code text-slate-200">A</code> (
+                      <code className="font-mono-code text-slate-200">M</code> then refers to{' '}
+                      <code className="font-mono-code text-slate-200">RAM[A]</code>).
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                    <div className="mb-1 font-semibold text-emerald-300">C-Instruction</div>
+                    <code className="font-mono-code text-amber-300">dest=comp;jump</code>
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      Computes <code className="font-mono-code text-slate-200">comp</code>, stores in{' '}
+                      <code className="font-mono-code text-slate-200">dest</code>, and jumps if{' '}
+                      <code className="font-mono-code text-slate-200">jump</code> holds. Both{' '}
+                      <code className="font-mono-code text-slate-200">dest=</code> and{' '}
+                      <code className="font-mono-code text-slate-200">;jump</code> are optional.
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                    <div className="mb-1 font-semibold text-amber-300">ROM Label</div>
+                    <code className="font-mono-code text-amber-300">(LABEL)</code>
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      Marks the ROM address of the next instruction (takes 0 ROM slots) for{' '}
+                      <code className="font-mono-code text-slate-200">@LABEL</code> jumps.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Mnemonics Tables: dest, comp, jump */}
+                <div className="grid gap-2.5 md:grid-cols-3 text-xs">
+                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                    <div className="mb-1.5 font-semibold text-slate-200">
+                      <code className="font-mono-code text-emerald-300">dest</code> (store result)
+                    </div>
+                    <table className="w-full font-mono-code text-[11px]">
+                      <tbody className="divide-y divide-slate-800/70 text-slate-300">
+                        <tr><td className="py-0.5 text-slate-500">omitted</td><td className="py-0.5 text-right text-slate-400">not stored</td></tr>
+                        <tr><td className="py-0.5 text-emerald-300">M</td><td className="py-0.5 text-right text-slate-400">RAM[A]</td></tr>
+                        <tr><td className="py-0.5 text-emerald-300">D</td><td className="py-0.5 text-right text-slate-400">D</td></tr>
+                        <tr><td className="py-0.5 text-emerald-300">MD</td><td className="py-0.5 text-right text-slate-400">RAM[A], D</td></tr>
+                        <tr><td className="py-0.5 text-emerald-300">A</td><td className="py-0.5 text-right text-slate-400">A</td></tr>
+                        <tr><td className="py-0.5 text-emerald-300">AM</td><td className="py-0.5 text-right text-slate-400">A, RAM[A]</td></tr>
+                        <tr><td className="py-0.5 text-emerald-300">AD</td><td className="py-0.5 text-right text-slate-400">A, D</td></tr>
+                        <tr><td className="py-0.5 text-emerald-300">AMD</td><td className="py-0.5 text-right text-slate-400">A, RAM[A], D</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                    <div className="mb-1.5 font-semibold text-slate-200">
+                      <code className="font-mono-code text-sky-300">comp</code> (28 ALU ops)
+                    </div>
+                    <div className="space-y-1.5 text-[11px]">
+                      <div>
+                        <span className="text-slate-500">Constants:</span>{' '}
+                        <code className="font-mono-code text-slate-200">0, 1, -1</code>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Unary:</span>{' '}
+                        <code className="font-mono-code text-slate-200">D, A, M, !D, !A, !M, -D, -A, -M</code>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Inc/Dec:</span>{' '}
+                        <code className="font-mono-code text-slate-200">D+1, A+1, M+1, D-1, A-1, M-1</code>
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Binary:</span>{' '}
+                        <code className="font-mono-code text-slate-200">
+                          D+A, D+M, D-A, D-M, A-D, M-D, D&amp;A, D&amp;M, D|A, D|M
+                        </code>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                    <div className="mb-1.5 font-semibold text-slate-200">
+                      <code className="font-mono-code text-rose-300">jump</code> (branch to A)
+                    </div>
+                    <table className="w-full font-mono-code text-[11px]">
+                      <tbody className="divide-y divide-slate-800/70 text-slate-300">
+                        <tr><td className="py-0.5 text-rose-300">JGT</td><td className="py-0.5 text-right text-slate-400">out &gt; 0</td></tr>
+                        <tr><td className="py-0.5 text-rose-300">JEQ</td><td className="py-0.5 text-right text-slate-400">out = 0</td></tr>
+                        <tr><td className="py-0.5 text-rose-300">JGE</td><td className="py-0.5 text-right text-slate-400">out ≥ 0</td></tr>
+                        <tr><td className="py-0.5 text-rose-300">JLT</td><td className="py-0.5 text-right text-slate-400">out &lt; 0</td></tr>
+                        <tr><td className="py-0.5 text-rose-300">JNE</td><td className="py-0.5 text-right text-slate-400">out ≠ 0</td></tr>
+                        <tr><td className="py-0.5 text-rose-300">JLE</td><td className="py-0.5 text-right text-slate-400">out ≤ 0</td></tr>
+                        <tr><td className="py-0.5 text-rose-300">JMP</td><td className="py-0.5 text-right text-slate-400">always</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                {/* Predefined Symbols, Variables RAM 16+, and Infinite Loop Rule */}
+                <div className="grid gap-3 md:grid-cols-2 text-xs">
+                  <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                    <div className="font-semibold text-slate-200">
+                      Predefined Symbols &amp; Variables (<code className="font-mono-code text-violet-300">RAM 16+</code>)
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-slate-300">
+                      <code className="font-mono-code text-sky-300">R0</code>–<code className="font-mono-code text-sky-300">R15</code> (0–15),{' '}
+                      <code className="font-mono-code text-sky-300">SP</code> (0),{' '}
+                      <code className="font-mono-code text-sky-300">LCL</code> (1),{' '}
+                      <code className="font-mono-code text-sky-300">ARG</code> (2),{' '}
+                      <code className="font-mono-code text-sky-300">THIS</code> (3),{' '}
+                      <code className="font-mono-code text-sky-300">THAT</code> (4),{' '}
+                      <code className="font-mono-code text-sky-300">SCREEN</code> (16384–24575),{' '}
+                      <code className="font-mono-code text-sky-300">KBD</code> (24576).
+                    </p>
+                    <div className="rounded border border-violet-500/30 bg-violet-500/10 p-2 text-[11px] text-violet-100">
+                      <strong>Variables:</strong> Any new <code className="font-mono-code">@name</code> symbol that is not predefined and not declared as{' '}
+                      <code className="font-mono-code">(name)</code> is automatically assigned a RAM address starting at{' '}
+                      <strong>16</strong> (<code className="font-mono-code">16</code>, <code className="font-mono-code">17</code>, <code className="font-mono-code">18</code>, …) in order of first appearance — displayed as{' '}
+                      <code className="font-mono-code text-violet-200">16(name)</code> in the Debugger&apos;s Variables Watch and RAM Inspector.
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
                     <div className="mb-1 font-semibold text-slate-200">Canonical Infinite Loop (Required)</div>
-                    <p className="mb-2 text-slate-400">
+                    <p className="mb-2 text-[11px] text-slate-400">
                       Standard tests require halting inside an explicit infinite loop. Falling past the end of ROM fails with{' '}
                       <code className="font-mono-code text-rose-300">MISSING_LOOP</code>.
                     </p>
@@ -209,17 +330,9 @@ set a 1, set b 1, eval, output;`}
 @END
 0;JMP`}
                     </pre>
-                  </div>
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
-                    <div className="mb-1 font-semibold text-slate-200">Valid ALU Mnemonics</div>
-                    <p className="font-mono-code text-[11px] leading-relaxed text-slate-300">
-                      0, 1, -1, D, A, M, !D, !A, !M, -D, -A, -M, D+1, A+1, M+1, D-1, A-1, M-1, D+A, D+M, D-A, D-M, A-D, M-D, D&amp;A, D&amp;M, D|A, D|M
-                    </p>
-                    <p className="mt-1.5 text-[11px] text-slate-400">
-                      Predefined: <code className="font-mono-code">R0..R15</code>, <code className="font-mono-code">SP=0</code>,{' '}
-                      <code className="font-mono-code">LCL=1</code>, <code className="font-mono-code">ARG=2</code>,{' '}
-                      <code className="font-mono-code">THIS=3</code>, <code className="font-mono-code">THAT=4</code>,{' '}
-                      <code className="font-mono-code">SCREEN=16384</code>, <code className="font-mono-code">KBD=24576</code>.
+                    <p className="mt-2 text-[11px] text-slate-400">
+                      <strong>Autocomplete:</strong> Type <code className="font-mono-code">@</code>, <code className="font-mono-code">=</code>, or <code className="font-mono-code">;</code> — or press{' '}
+                      <kbd className="rounded border border-slate-700 bg-slate-800 px-1 py-0.5 text-[10px]">Ctrl+Space</kbd> — for context-aware symbols, file labels, <code className="font-mono-code">RAM 16+</code> variables, and mnemonics.
                     </p>
                   </div>
                 </div>

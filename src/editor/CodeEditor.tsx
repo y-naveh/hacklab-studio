@@ -8,6 +8,7 @@ import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import {
   activePcLineField,
   asmSyntaxExtension,
+  createAsmAutocompleteSource,
   createAsmBreakpointGutter,
   createAsmLinter,
   setActivePcLineEffect,
@@ -202,6 +203,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
       asmSyntaxExtension,
       activePcLineField,
       createAsmBreakpointGutter(onToggleBreakpointRef),
+      autocompletion({ override: [createAsmAutocompleteSource()] }),
       createAsmLinter(),
     ];
   };
