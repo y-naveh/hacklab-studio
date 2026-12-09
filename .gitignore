@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+offline-app/
+*.tsbuildinfo
+
+# External campaign packs & local reference solutions (never commit)
+*.dev
+tests/reference-solutions/
+
+# Logs & local env
+*.log
+.DS_Store
+.env
+.env.local
+.wrangler/

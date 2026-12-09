@@ -1,0 +1,736 @@
+import { parseHDL } from './hdlParser';
+import { isStandardChipName, STANDARD_CHIPS } from './standardChips';
+import { BusSlice, PinDef } from './types';
+
+export interface SchematicChipSpec {
+  name: string;
+  inputs: PinDef[];
+  outputs: PinDef[];
+  clocked: boolean;
+}
+
+export type SchematicEndpoint =
+  | { kind: 'chipIn'; pin: string; slice?: BusSlice }
+  | { kind: 'chipOut'; pin: string; slice?: BusSlice }
+  | { kind: 'partPin'; nodeId: string; pin: string; slice?: BusSlice }
+  | { kind: 'const'; value: 'true' | 'false' };
+
+export interface SchematicNode {
+  id: string;
+  partName: string;
+  x: number;
+  y: number;
+}
+
+export interface SchematicEdge {
+  id: string;
+  source: SchematicEndpoint;
+  target: SchematicEndpoint;
+  wireName?: string;
+}
+
+export interface SchematicGraph {
+  chipName: string;
+  inputs: PinDef[];
+  outputs: PinDef[];
+  nodes: SchematicNode[];
+  edges: SchematicEdge[];
+}
+
+export interface SchematicError {
+  line: number;
+  message: string;
+}
+
+export type HdlToSchematicResult =
+  | { ok: true; graph: SchematicGraph }
+  | { ok: false; errors: SchematicError[] };
+
+export interface HdlToSchematicOptions {
+  customChips?: Record<string, string>;
+  prevPositions?: Record<string, { x: number; y: number }>;
+}
+
+const RESERVED_IDENTIFIERS = new Set([
+  'CHIP',
+  'IN',
+  'OUT',
+  'PARTS',
+  'BUILTIN',
+  'CLOCKED',
+  'true',
+  'false',
+]);
+
+export function formatSlice(slice?: BusSlice): string {
+  if (!slice) return '';
+  return slice.start === slice.end ? `[${slice.start}]` : `[${slice.start}..${slice.end}]`;
+}
+
+export function sliceWidth(fullWidth: number, slice?: BusSlice): number {
+  if (!slice) return fullWidth;
+  return Math.max(1, slice.end - slice.start + 1);
+}
+
+export function buildCustomChipSpecMap(
+  customChips?: Record<string, string>
+): Record<string, SchematicChipSpec> {
+  const out: Record<string, SchematicChipSpec> = {};
+  if (!customChips) return out;
+  for (const [key, src] of Object.entries(customChips)) {
+    const parsed = parseHDL(src);
+    if (!parsed.chip) continue;
+    const isClocked = parsed.chip.parts.some(
+      (p) => isStandardChipName(p.name) && STANDARD_CHIPS[p.name].clocked
+    );
+    const spec: SchematicChipSpec = {
+      name: parsed.chip.name,
+      inputs: parsed.chip.inputs.map((p) => ({ name: p.name, width: p.width })),
+      outputs: parsed.chip.outputs.map((p) => ({ name: p.name, width: p.width })),
+      clocked: isClocked,
+    };
+    out[key] = spec;
+    out[parsed.chip.name] = spec;
+  }
+  return out;
+}
+
+export function resolveSchematicChipSpec(
+  partName: string,
+  customSpecs: Record<string, SchematicChipSpec>
+): SchematicChipSpec | null {
+  if (isStandardChipName(partName)) {
+    const s = STANDARD_CHIPS[partName];
+    return {
+      name: s.name,
+      inputs: s.inputs,
+      outputs: s.outputs,
+      clocked: s.clocked,
+    };
+  }
+  return customSpecs[partName] ?? null;
+}
+
+/** Dynamic card sizing so wide chips (Mux8Way16, ALU, DMux8Way, CPU) never overlap pins. */
+export function getNodeDimensions(spec: SchematicChipSpec | null): { width: number; height: number } {
+  const inCount = spec?.inputs.length ?? 2;
+  const outCount = spec?.outputs.length ?? 1;
+  const maxPins = Math.max(inCount, outCount, 1);
+  const headerH = 30;
+  const pinRowH = 24;
+  const bottomPad = 10;
+  const height = Math.max(66, headerH + maxPins * pinRowH + bottomPad);
+  const longestName = Math.max(
+    spec?.name.length ?? 4,
+    ...(spec?.inputs.map((p) => p.name.length + (p.width > 1 ? 4 : 0)) ?? [2]),
+    ...(spec?.outputs.map((p) => p.name.length + (p.width > 1 ? 4 : 0)) ?? [3])
+  );
+  const width = Math.max(146, Math.min(220, longestName * 7 + 84));
+  return { width, height };
+}
+
+export function getEndpointBitWidth(
+  ep: SchematicEndpoint,
+  graph: SchematicGraph,
+  customSpecs: Record<string, SchematicChipSpec>
+): number | null {
+  if (ep.kind === 'const') return null; // matches any width
+  if (ep.kind === 'chipIn') {
+    const pin = graph.inputs.find((p) => p.name === ep.pin);
+    return pin ? sliceWidth(pin.width, ep.slice) : null;
+  }
+  if (ep.kind === 'chipOut') {
+    const pin = graph.outputs.find((p) => p.name === ep.pin);
+    return pin ? sliceWidth(pin.width, ep.slice) : null;
+  }
+  const node = graph.nodes.find((n) => n.id === ep.nodeId);
+  if (!node) return null;
+  const spec = resolveSchematicChipSpec(node.partName, customSpecs);
+  if (!spec) return null;
+  const pin =
+    spec.inputs.find((p) => p.name === ep.pin) ?? spec.outputs.find((p) => p.name === ep.pin);
+  return pin ? sliceWidth(pin.width, ep.slice) : null;
+}
+
+/**
+ * Computes a clean left-to-right topological layered layout.
+ * Breaks feedback cycles at clocked chips (DFF, Register, RAM, PC, CPU, etc.)
+ * AND guards against arbitrary combinational cycles so layout always terminates cleanly.
+ */
+export function autoLayoutSchematic(
+  graph: SchematicGraph,
+  customChips?: Record<string, string>
+): SchematicGraph {
+  const customSpecs = buildCustomChipSpecMap(customChips);
+  const nodes = graph.nodes;
+  if (nodes.length === 0) return { ...graph, nodes: [] };
+
+  const nodeIdxMap = new Map<string, number>();
+  nodes.forEach((n, idx) => nodeIdxMap.set(n.id, idx));
+
+  const adj: number[][] = Array.from({ length: nodes.length }, () => []);
+  const inDegree = new Int32Array(nodes.length);
+  const seenEdge = new Set<string>();
+
+  for (const edge of graph.edges) {
+    if (edge.source.kind !== 'partPin' || edge.target.kind !== 'partPin') continue;
+    const u = nodeIdxMap.get(edge.source.nodeId);
+    const v = nodeIdxMap.get(edge.target.nodeId);
+    if (u === undefined || v === undefined || u === v) continue;
+
+    // Break cycles at clocked sources so sequential feedback (e.g. DFF -> Mux -> DFF) lays out cleanly
+    const srcSpec = resolveSchematicChipSpec(nodes[u].partName, customSpecs);
+    if (srcSpec?.clocked) continue;
+
+    const edgeKey = `${u}->${v}`;
+    if (seenEdge.has(edgeKey)) continue;
+    seenEdge.add(edgeKey);
+    adj[u].push(v);
+    inDegree[v]++;
+  }
+
+  // Kahn's topological sort with longest-path layer assignment
+  const layer = new Int32Array(nodes.length);
+  const queue: number[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    if (inDegree[i] === 0) queue.push(i);
+  }
+
+  const visited = new Uint8Array(nodes.length);
+  let head = 0;
+  let maxLayer = 0;
+
+  while (head < queue.length) {
+    const u = queue[head++];
+    visited[u] = 1;
+    for (const v of adj[u]) {
+      if (layer[u] + 1 > layer[v]) {
+        layer[v] = layer[u] + 1;
+        if (layer[v] > maxLayer) maxLayer = layer[v];
+      }
+      inDegree[v]--;
+      if (inDegree[v] === 0) queue.push(v);
+    }
+  }
+
+  // Fallback for any nodes stuck in an invalid combinational cycle
+  let cycleFallbackLayer = maxLayer + 1;
+  for (let i = 0; i < nodes.length; i++) {
+    if (!visited[i]) {
+      layer[i] = cycleFallbackLayer;
+      if (cycleFallbackLayer > maxLayer) maxLayer = cycleFallbackLayer;
+    }
+  }
+
+  // Group nodes by column layer
+  const columns: number[][] = Array.from({ length: maxLayer + 1 }, () => []);
+  for (let i = 0; i < nodes.length; i++) {
+    columns[layer[i]].push(i);
+  }
+
+  const startX = 220;
+  const colGap = 90;
+  const rowGap = 32;
+  const topY = 56;
+
+  const positioned = nodes.map((n) => ({ ...n }));
+  let cursorX = startX;
+
+  for (let c = 0; c < columns.length; c++) {
+    const colIndices = columns[c];
+    if (colIndices.length === 0) continue;
+    let colMaxWidth = 160;
+    let cursorY = topY;
+
+    for (const idx of colIndices) {
+      const spec = resolveSchematicChipSpec(nodes[idx].partName, customSpecs);
+      const dims = getNodeDimensions(spec);
+      if (dims.width > colMaxWidth) colMaxWidth = dims.width;
+      positioned[idx].x = cursorX;
+      positioned[idx].y = cursorY;
+      cursorY += dims.height + rowGap;
+    }
+
+    cursorX += colMaxWidth + colGap;
+  }
+
+  return {
+    ...graph,
+    nodes: positioned,
+  };
+}
+
+/**
+ * Parses valid HDL text into an interactive SchematicGraph.
+ * Preserves existing internal wire names, fan-out, bus slices, true/false constants,
+ * and partial/unconnected parts (e.g. `Nand();` or `Nand(a=a);`).
+ */
+export function hdlToSchematic(
+  source: string,
+  options: HdlToSchematicOptions = {}
+): HdlToSchematicResult {
+  const { chip, diagnostics } = parseHDL(source);
+  const parseErrors = diagnostics.filter((d) => d.severity === 'error');
+  if (!chip || parseErrors.length > 0) {
+    return {
+      ok: false,
+      errors: parseErrors.map((d) => ({ line: d.line, message: d.message })),
+    };
+  }
+
+  const customSpecs = buildCustomChipSpecMap(options.customChips);
+  const errors: SchematicError[] = [];
+
+  const inPinSet = new Set(chip.inputs.map((p) => p.name));
+  const outPinSet = new Set(chip.outputs.map((p) => p.name));
+
+  // Build deterministic stable node IDs per part type occurrence (e.g. Nand_1, Nand_2)
+  const typeCounters: Record<string, number> = {};
+  const nodes: SchematicNode[] = [];
+  const partSpecs: SchematicChipSpec[] = [];
+
+  for (const part of chip.parts) {
+    const spec = resolveSchematicChipSpec(part.name, customSpecs);
+    if (!spec) {
+      errors.push({
+        line: part.line,
+        message: `Unknown chip '${part.name}' cannot be placed on the schematic.`,
+      });
+      continue;
+    }
+    typeCounters[part.name] = (typeCounters[part.name] ?? 0) + 1;
+    const id = `${part.name}_${typeCounters[part.name]}`;
+    nodes.push({ id, partName: part.name, x: 0, y: 0 });
+    partSpecs.push(spec);
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  const edges: SchematicEdge[] = [];
+  let edgeCounter = 0;
+  const nextEdgeId = () => `e_${++edgeCounter}`;
+
+  // Pass 1: collect part output bindings (chipOut edges + internal wire driver map)
+  const wireDrivers = new Map<string, { nodeId: string; pin: string; slice?: BusSlice }>();
+
+  for (let i = 0; i < chip.parts.length; i++) {
+    const part = chip.parts[i];
+    const spec = partSpecs[i];
+    const node = nodes[i];
+    const outNames = new Set(spec.outputs.map((p) => p.name));
+
+    for (const conn of part.connections) {
+      if (!outNames.has(conn.lhsPin)) continue;
+
+      if (outPinSet.has(conn.rhsName)) {
+        edges.push({
+          id: nextEdgeId(),
+          source: {
+            kind: 'partPin',
+            nodeId: node.id,
+            pin: conn.lhsPin,
+            ...(conn.lhsSlice ? { slice: { ...conn.lhsSlice } } : {}),
+          },
+          target: {
+            kind: 'chipOut',
+            pin: conn.rhsName,
+            ...(conn.rhsSlice ? { slice: { ...conn.rhsSlice } } : {}),
+          },
+        });
+      } else if (
+        conn.rhsName !== 'true' &&
+        conn.rhsName !== 'false' &&
+        !inPinSet.has(conn.rhsName)
+      ) {
+        if (conn.rhsSlice) {
+          errors.push({
+            line: conn.line,
+            message: `Sub-busing internal wire '${conn.rhsName}' is disallowed in HDL.`,
+          });
+          continue;
+        }
+        wireDrivers.set(conn.rhsName, {
+          nodeId: node.id,
+          pin: conn.lhsPin,
+          slice: conn.lhsSlice ? { ...conn.lhsSlice } : undefined,
+        });
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  // Pass 2: collect part input bindings (const, chipIn, and internal wires)
+  for (let i = 0; i < chip.parts.length; i++) {
+    const part = chip.parts[i];
+    const spec = partSpecs[i];
+    const node = nodes[i];
+    const inNames = new Set(spec.inputs.map((p) => p.name));
+
+    for (const conn of part.connections) {
+      if (!inNames.has(conn.lhsPin)) continue;
+
+      const target: SchematicEndpoint = {
+        kind: 'partPin',
+        nodeId: node.id,
+        pin: conn.lhsPin,
+        ...(conn.lhsSlice ? { slice: { ...conn.lhsSlice } } : {}),
+      };
+
+      if (conn.rhsName === 'true' || conn.rhsName === 'false') {
+        edges.push({
+          id: nextEdgeId(),
+          source: { kind: 'const', value: conn.rhsName },
+          target,
+        });
+      } else if (inPinSet.has(conn.rhsName)) {
+        edges.push({
+          id: nextEdgeId(),
+          source: {
+            kind: 'chipIn',
+            pin: conn.rhsName,
+            ...(conn.rhsSlice ? { slice: { ...conn.rhsSlice } } : {}),
+          },
+          target,
+        });
+      } else if (!outPinSet.has(conn.rhsName)) {
+        if (conn.rhsSlice) {
+          errors.push({
+            line: conn.line,
+            message: `Sub-busing internal wire '${conn.rhsName}' is disallowed in HDL.`,
+          });
+          continue;
+        }
+        const drv = wireDrivers.get(conn.rhsName);
+        if (drv) {
+          edges.push({
+            id: nextEdgeId(),
+            source: {
+              kind: 'partPin',
+              nodeId: drv.nodeId,
+              pin: drv.pin,
+              ...(drv.slice ? { slice: { ...drv.slice } } : {}),
+            },
+            target,
+            wireName: conn.rhsName,
+          });
+        }
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  const baseGraph: SchematicGraph = {
+    chipName: chip.name,
+    inputs: chip.inputs.map((p) => ({ name: p.name, width: p.width })),
+    outputs: chip.outputs.map((p) => ({ name: p.name, width: p.width })),
+    nodes,
+    edges,
+  };
+
+  const laidOut = autoLayoutSchematic(baseGraph, options.customChips);
+
+  if (options.prevPositions) {
+    for (const node of laidOut.nodes) {
+      const prev = options.prevPositions[node.id];
+      if (prev) {
+        node.x = prev.x;
+        node.y = prev.y;
+      }
+    }
+  }
+
+  return { ok: true, graph: laidOut };
+}
+
+function isValidWireIdentifier(name: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !RESERVED_IDENTIFIERS.has(name);
+}
+
+function sourceGroupKey(ep: Extract<SchematicEndpoint, { kind: 'partPin' }>): string {
+  return `${ep.nodeId}::${ep.pin}::${formatSlice(ep.slice)}`;
+}
+
+/**
+ * Deterministically compiles a SchematicGraph into clean, readable, valid HDL.
+ * - Auto-names internal wires cleanly (e.g. nand1_out, mux2_out, alu1_zr) avoiding collisions.
+ * - Reuses a single wire name for fan-out from the same part output slice.
+ * - Emits valid partial HDL (`Nand();`, `Nand(a=a);`) for newly placed / partially wired parts.
+ * - Never generates illegal sub-busing on internal wires.
+ */
+export function schematicToHdl(
+  graph: SchematicGraph,
+  customChips?: Record<string, string>
+): string {
+  const customSpecs = buildCustomChipSpecMap(customChips);
+  const usedNames = new Set<string>(RESERVED_IDENTIFIERS);
+  for (const p of graph.inputs) usedNames.add(p.name);
+  for (const p of graph.outputs) usedNames.add(p.name);
+
+  // Assign stable 1-based instance numbers per part type for clean wire names (nand1_out, mux2_out...)
+  const partInstanceNum = new Map<string, number>();
+  const partTypeCounts: Record<string, number> = {};
+  const nodeMap = new Map<string, SchematicNode>();
+  for (const node of graph.nodes) {
+    nodeMap.set(node.id, node);
+    partTypeCounts[node.partName] = (partTypeCounts[node.partName] ?? 0) + 1;
+    partInstanceNum.set(node.id, partTypeCounts[node.partName]);
+  }
+
+  // Group internal (partPin -> partPin) edges by exact (sourceNodeId, sourcePin, sourceSlice)
+  const internalGroups = new Map<
+    string,
+    {
+      source: Extract<SchematicEndpoint, { kind: 'partPin' }>;
+      edges: SchematicEdge[];
+      preferredName?: string;
+    }
+  >();
+
+  for (const edge of graph.edges) {
+    if (edge.source.kind === 'partPin' && edge.target.kind === 'partPin') {
+      if (!nodeMap.has(edge.source.nodeId) || !nodeMap.has(edge.target.nodeId)) continue;
+      const key = sourceGroupKey(edge.source);
+      let grp = internalGroups.get(key);
+      if (!grp) {
+        grp = { source: edge.source, edges: [] };
+        internalGroups.set(key, grp);
+      }
+      grp.edges.push(edge);
+      if (!grp.preferredName && edge.wireName && isValidWireIdentifier(edge.wireName)) {
+        grp.preferredName = edge.wireName;
+      }
+    }
+  }
+
+  // Resolve unique collision-free wire name per internal source group
+  const groupWireName = new Map<string, string>();
+
+  // Pass A: honor explicit valid user wireNames first
+  for (const [key, grp] of internalGroups.entries()) {
+    if (grp.preferredName && !usedNames.has(grp.preferredName)) {
+      usedNames.add(grp.preferredName);
+      groupWireName.set(key, grp.preferredName);
+    }
+  }
+
+  // Pass B: auto-generate smart names for remaining groups
+  for (const [key, grp] of internalGroups.entries()) {
+    if (groupWireName.has(key)) continue;
+    const node = nodeMap.get(grp.source.nodeId)!;
+    const instNum = partInstanceNum.get(node.id) ?? 1;
+    const basePart = node.partName.toLowerCase();
+    const sliceSuffix = grp.source.slice
+      ? grp.source.slice.start === grp.source.slice.end
+        ? `_b${grp.source.slice.start}`
+        : `_b${grp.source.slice.start}_${grp.source.slice.end}`
+      : '';
+    const baseName = `${basePart}${instNum}_${grp.source.pin}${sliceSuffix}`;
+
+    let candidate = baseName;
+    let suffix = 2;
+    while (usedNames.has(candidate)) {
+      candidate = `${baseName}_${suffix++}`;
+    }
+    usedNames.add(candidate);
+    groupWireName.set(key, candidate);
+  }
+
+  // Build ordered pin bindings for every node
+  const nodeBindings = new Map<string, string[]>();
+  for (const node of graph.nodes) {
+    const spec = resolveSchematicChipSpec(node.partName, customSpecs);
+    const inOrder = spec ? spec.inputs.map((p) => p.name) : [];
+    const outOrder = spec ? spec.outputs.map((p) => p.name) : [];
+
+    const inConnsByPin = new Map<string, string[]>();
+    const outConnsByPin = new Map<string, string[]>();
+
+    // Collect incoming edges targeting this node's input pins
+    for (const edge of graph.edges) {
+      if (edge.target.kind !== 'partPin' || edge.target.nodeId !== node.id) continue;
+      const lhs = `${edge.target.pin}${formatSlice(edge.target.slice)}`;
+      let rhs: string | null = null;
+      if (edge.source.kind === 'const') {
+        rhs = edge.source.value;
+      } else if (edge.source.kind === 'chipIn') {
+        rhs = `${edge.source.pin}${formatSlice(edge.source.slice)}`;
+      } else if (edge.source.kind === 'partPin') {
+        rhs = groupWireName.get(sourceGroupKey(edge.source)) ?? null;
+      }
+      if (rhs !== null) {
+        const list = inConnsByPin.get(edge.target.pin) ?? [];
+        const binding = `${lhs}=${rhs}`;
+        if (!list.includes(binding)) list.push(binding);
+        inConnsByPin.set(edge.target.pin, list);
+      }
+    }
+
+    // Collect outgoing chipOut edges from this node's output pins
+    for (const edge of graph.edges) {
+      if (
+        edge.source.kind === 'partPin' &&
+        edge.source.nodeId === node.id &&
+        edge.target.kind === 'chipOut'
+      ) {
+        const lhs = `${edge.source.pin}${formatSlice(edge.source.slice)}`;
+        const rhs = `${edge.target.pin}${formatSlice(edge.target.slice)}`;
+        const list = outConnsByPin.get(edge.source.pin) ?? [];
+        const binding = `${lhs}=${rhs}`;
+        if (!list.includes(binding)) list.push(binding);
+        outConnsByPin.set(edge.source.pin, list);
+      }
+    }
+
+    // Collect outgoing internal wire bindings (at most one per source group for fan-out!)
+    for (const [key, grp] of internalGroups.entries()) {
+      if (grp.source.nodeId !== node.id) continue;
+      const wName = groupWireName.get(key);
+      if (!wName) continue;
+      const lhs = `${grp.source.pin}${formatSlice(grp.source.slice)}`;
+      const list = outConnsByPin.get(grp.source.pin) ?? [];
+      const binding = `${lhs}=${wName}`;
+      if (!list.includes(binding)) list.push(binding);
+      outConnsByPin.set(grp.source.pin, list);
+    }
+
+    const ordered: string[] = [];
+    const seenIn = new Set<string>();
+    for (const pin of inOrder) {
+      seenIn.add(pin);
+      const list = inConnsByPin.get(pin);
+      if (list) ordered.push(...list);
+    }
+    for (const [pin, list] of inConnsByPin.entries()) {
+      if (!seenIn.has(pin)) ordered.push(...list);
+    }
+
+    const seenOut = new Set<string>();
+    for (const pin of outOrder) {
+      seenOut.add(pin);
+      const list = outConnsByPin.get(pin);
+      if (list) ordered.push(...list);
+    }
+    for (const [pin, list] of outConnsByPin.entries()) {
+      if (!seenOut.has(pin)) ordered.push(...list);
+    }
+
+    nodeBindings.set(node.id, ordered);
+  }
+
+  const lines: string[] = [];
+  lines.push(`CHIP ${graph.chipName || 'MyChip'} {`);
+  if (graph.inputs.length > 0) {
+    const inDecls = graph.inputs
+      .map((p) => (p.width > 1 ? `${p.name}[${p.width}]` : p.name))
+      .join(', ');
+    lines.push(`    IN ${inDecls};`);
+  }
+  if (graph.outputs.length > 0) {
+    const outDecls = graph.outputs
+      .map((p) => (p.width > 1 ? `${p.name}[${p.width}]` : p.name))
+      .join(', ');
+    lines.push(`    OUT ${outDecls};`);
+  }
+  lines.push('    PARTS:');
+  for (const node of graph.nodes) {
+    const bindings = nodeBindings.get(node.id) ?? [];
+    lines.push(`    ${node.partName}(${bindings.join(', ')});`);
+  }
+  lines.push('}');
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Returns the resolved auto/custom wire name for every internal edge in the graph,
+ * so the Schematic Canvas renders exact wire labels matching the generated HDL.
+ */
+export function resolveEdgeWireNames(
+  graph: SchematicGraph,
+  customChips?: Record<string, string>
+): Record<string, string> {
+  // Re-run the exact same deterministic naming rules as schematicToHdl
+  const customSpecs = buildCustomChipSpecMap(customChips);
+  void customSpecs;
+  const usedNames = new Set<string>(RESERVED_IDENTIFIERS);
+  for (const p of graph.inputs) usedNames.add(p.name);
+  for (const p of graph.outputs) usedNames.add(p.name);
+
+  const partInstanceNum = new Map<string, number>();
+  const partTypeCounts: Record<string, number> = {};
+  const nodeMap = new Map<string, SchematicNode>();
+  for (const node of graph.nodes) {
+    nodeMap.set(node.id, node);
+    partTypeCounts[node.partName] = (partTypeCounts[node.partName] ?? 0) + 1;
+    partInstanceNum.set(node.id, partTypeCounts[node.partName]);
+  }
+
+  const internalGroups = new Map<
+    string,
+    {
+      source: Extract<SchematicEndpoint, { kind: 'partPin' }>;
+      edges: SchematicEdge[];
+      preferredName?: string;
+    }
+  >();
+
+  for (const edge of graph.edges) {
+    if (edge.source.kind === 'partPin' && edge.target.kind === 'partPin') {
+      if (!nodeMap.has(edge.source.nodeId) || !nodeMap.has(edge.target.nodeId)) continue;
+      const key = sourceGroupKey(edge.source);
+      let grp = internalGroups.get(key);
+      if (!grp) {
+        grp = { source: edge.source, edges: [] };
+        internalGroups.set(key, grp);
+      }
+      grp.edges.push(edge);
+      if (!grp.preferredName && edge.wireName && isValidWireIdentifier(edge.wireName)) {
+        grp.preferredName = edge.wireName;
+      }
+    }
+  }
+
+  const groupWireName = new Map<string, string>();
+  for (const [key, grp] of internalGroups.entries()) {
+    if (grp.preferredName && !usedNames.has(grp.preferredName)) {
+      usedNames.add(grp.preferredName);
+      groupWireName.set(key, grp.preferredName);
+    }
+  }
+  for (const [key, grp] of internalGroups.entries()) {
+    if (groupWireName.has(key)) continue;
+    const node = nodeMap.get(grp.source.nodeId)!;
+    const instNum = partInstanceNum.get(node.id) ?? 1;
+    const basePart = node.partName.toLowerCase();
+    const sliceSuffix = grp.source.slice
+      ? grp.source.slice.start === grp.source.slice.end
+        ? `_b${grp.source.slice.start}`
+        : `_b${grp.source.slice.start}_${grp.source.slice.end}`
+      : '';
+    const baseName = `${basePart}${instNum}_${grp.source.pin}${sliceSuffix}`;
+    let candidate = baseName;
+    let suffix = 2;
+    while (usedNames.has(candidate)) {
+      candidate = `${baseName}_${suffix++}`;
+    }
+    usedNames.add(candidate);
+    groupWireName.set(key, candidate);
+  }
+
+  const edgeLabels: Record<string, string> = {};
+  for (const [key, grp] of internalGroups.entries()) {
+    const name = groupWireName.get(key);
+    if (!name) continue;
+    for (const edge of grp.edges) {
+      edgeLabels[edge.id] = name;
+    }
+  }
+  return edgeLabels;
+}

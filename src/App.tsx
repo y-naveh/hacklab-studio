@@ -1,0 +1,497 @@
+import { BookOpen, Cpu, Layers, Settings, Terminal } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { AsmWorkbench } from './components/asm/AsmWorkbench';
+import { HdlWorkbench } from './components/hdl/HdlWorkbench';
+import { HelpModal } from './components/shared/HelpModal';
+import { SettingsModal, StudioSettings } from './components/shared/SettingsModal';
+import { StoryAsmWorkspace } from './components/story/StoryAsmWorkspace';
+import { StoryHdlWorkspace } from './components/story/StoryHdlWorkspace';
+import { StoryLevelSelect } from './components/story/StoryLevelSelect';
+import { decodeDevPackBytes } from './core/devPack/codec';
+import { HackLabDevPack } from './core/devPack/schema';
+import {
+  importAndMergePack,
+  loadStoredPackState,
+  removeLoadedPack,
+  saveLevelProgress,
+  StoredLevelProgress,
+} from './core/devPack/storage';
+
+const STORAGE_SETTINGS = 'hacklab.studio.settings';
+
+function loadSettings(): StudioSettings {
+  try {
+    const raw = localStorage.getItem(STORAGE_SETTINGS);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<StudioSettings>;
+      return {
+        fontSize: typeof parsed.fontSize === 'number' ? parsed.fontSize : 13,
+        numberFormat:
+          parsed.numberFormat === 'bin' || parsed.numberFormat === 'hex'
+            ? parsed.numberFormat
+            : 'dec',
+        progressiveLock: Boolean(parsed.progressiveLock),
+      };
+    }
+  } catch {
+    // ignore malformed localStorage
+  }
+  return { fontSize: 13, numberFormat: 'dec', progressiveLock: false };
+}
+
+export function App() {
+  const [editorDomain, setEditorDomain] = useState<'hdl' | 'asm'>('hdl');
+  const [appMode, setAppMode] = useState<'workbench' | 'pack'>('workbench');
+  const [settings, setSettings] = useState<StudioSettings>(loadSettings);
+
+  // External .dev pack state (IndexedDB only)
+  const [loadedPack, setLoadedPack] = useState<HackLabDevPack | null>(null);
+  const [hdlProgress, setHdlProgress] = useState<Record<string, StoredLevelProgress>>({});
+  const [asmProgress, setAsmProgress] = useState<Record<string, StoredLevelProgress>>({});
+  const [selectedHdlLevelId, setSelectedHdlLevelId] = useState<string | null>(null);
+  const [selectedAsmLevelId, setSelectedAsmLevelId] = useState<string | null>(null);
+
+  const [showHelp, setShowHelp] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+  const [packError, setPackError] = useState<string | null>(null);
+  const [packNotice, setPackNotice] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+
+  const [hdlDrops, setHdlDrops] = useState<
+    Array<{ kind: 'hdl' | 'hdltest' | 'tst' | 'cmp' | 'hack'; content: string; name: string }>
+  >([]);
+  const [asmDrops, setAsmDrops] = useState<
+    Array<{ kind: 'asm' | 'hacktest' | 'tst' | 'cmp'; content: string; name: string }>
+  >([]);
+  const [hdlDemoTrigger, setHdlDemoTrigger] = useState(0);
+  const [asmDemoTrigger, setAsmDemoTrigger] = useState(0);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_SETTINGS, JSON.stringify(settings));
+  }, [settings]);
+
+  // Hydrate any locally stored .dev pack from IndexedDB on mount
+  useEffect(() => {
+    let active = true;
+    loadStoredPackState()
+      .then((state) => {
+        if (!active) return;
+        setLoadedPack(state.pack);
+        setHdlProgress(state.hdlProgress);
+        setAsmProgress(state.asmProgress);
+      })
+      .catch(() => {
+        // IndexedDB unavailable; stay in clean vanilla mode
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleImportPackBytes = async (bytes: Uint8Array): Promise<boolean> => {
+    setPackError(null);
+    setPackNotice(null);
+    const validated = await decodeDevPackBytes(bytes);
+    if (!validated.ok || !validated.pack) {
+      setPackError(validated.errors.slice(0, 4).join(' '));
+      return false;
+    }
+    const merged = await importAndMergePack(validated.pack);
+    setLoadedPack(merged);
+    setPackNotice(
+      `Loaded "${merged.ui.modeLabel}" (${merged.hdl?.levels.length ?? 0} HDL, ${merged.asm?.levels.length ?? 0} ASM levels) locally in IndexedDB.`
+    );
+    return true;
+  };
+
+  const handleImportPackFile = async (file: File) => {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    await handleImportPackBytes(bytes);
+  };
+
+  const handleRemovePack = async (clearProgress: boolean) => {
+    await removeLoadedPack(clearProgress);
+    setLoadedPack(null);
+    setAppMode('workbench');
+    setSelectedHdlLevelId(null);
+    setSelectedAsmLevelId(null);
+    if (clearProgress) {
+      setHdlProgress({});
+      setAsmProgress({});
+    }
+    setPackNotice(null);
+    setPackError(null);
+  };
+
+  const handleSaveProgress = async (
+    domain: 'hdl' | 'asm',
+    levelId: string,
+    next: StoredLevelProgress
+  ) => {
+    await saveLevelProgress(domain, levelId, next);
+    if (domain === 'hdl') {
+      setHdlProgress((prev) => ({ ...prev, [levelId]: next }));
+    } else {
+      setAsmProgress((prev) => ({ ...prev, [levelId]: next }));
+    }
+  };
+
+  const handleGlobalDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragActive(false);
+    const files = Array.from(e.dataTransfer.files);
+    if (files.length === 0) return;
+
+    // Read .dev files strictly as binary ArrayBuffer (never UTF-8 text!) to preserve gzip+XOR bytes
+    const devFiles: File[] = [];
+    const textFiles: File[] = [];
+    for (const f of files) {
+      if (f.name.toLowerCase().endsWith('.dev')) {
+        devFiles.push(f);
+      } else {
+        textFiles.push(f);
+      }
+    }
+
+    for (const df of devFiles) {
+      const bytes = new Uint8Array(await df.arrayBuffer());
+      const ok = await handleImportPackBytes(bytes);
+      if (ok) {
+        setAppMode('pack');
+      } else {
+        setShowSettings(true);
+      }
+    }
+
+    if (textFiles.length === 0) return;
+
+    const loaded = await Promise.all(
+      textFiles.map(async (f) => ({
+        name: f.name,
+        lower: f.name.toLowerCase(),
+        content: await f.text(),
+      }))
+    );
+
+    // Detect if a dropped .tst determines the domain for a paired .cmp dropped alongside it
+    let pairedScriptDomain: 'hdl' | 'asm' | null = null;
+    for (const item of loaded) {
+      if (item.lower.endsWith('.tst')) {
+        const isHdl = /\bload\s+\S+\.hdl\b/i.test(item.content) || /\beval\b/i.test(item.content);
+        const isAsm = /\bload\s+\S+\.asm\b/i.test(item.content) || /\bticktock\b/i.test(item.content);
+        if (isHdl && !isAsm) pairedScriptDomain = 'hdl';
+        else if (isAsm && !isHdl) pairedScriptDomain = 'asm';
+      }
+    }
+
+    const nextHdl: Array<{ kind: 'hdl' | 'hdltest' | 'tst' | 'cmp' | 'hack'; content: string; name: string }> = [];
+    const nextAsm: Array<{ kind: 'asm' | 'hacktest' | 'tst' | 'cmp'; content: string; name: string }> = [];
+
+    for (const { name, lower, content } of loaded) {
+      if (lower.endsWith('.hdl')) {
+        setEditorDomain('hdl');
+        setAppMode('workbench');
+        nextHdl.push({ kind: 'hdl', content, name });
+      } else if (lower.endsWith('.asm')) {
+        setEditorDomain('asm');
+        setAppMode('workbench');
+        nextAsm.push({ kind: 'asm', content, name });
+      } else if (lower.endsWith('.hdltest')) {
+        setEditorDomain('hdl');
+        setAppMode('workbench');
+        nextHdl.push({ kind: 'hdltest', content, name });
+      } else if (lower.endsWith('.hacktest')) {
+        setEditorDomain('asm');
+        setAppMode('workbench');
+        nextAsm.push({ kind: 'hacktest', content, name });
+      } else if (lower.endsWith('.hack')) {
+        setEditorDomain('hdl');
+        setAppMode('workbench');
+        nextHdl.push({ kind: 'hack', content, name });
+      } else if (lower.endsWith('.json')) {
+        try {
+          const parsed = JSON.parse(content) as Record<string, unknown>;
+          if (parsed.format === 'hacklab-dev-pack') {
+            const ok = await handleImportPackBytes(new TextEncoder().encode(content));
+            if (ok) setAppMode('pack');
+            continue;
+          }
+          if (Array.isArray(parsed.steps) || typeof parsed.chipName === 'string') {
+            setEditorDomain('hdl');
+            setAppMode('workbench');
+            nextHdl.push({ kind: 'hdltest', content, name });
+          } else {
+            setEditorDomain('asm');
+            setAppMode('workbench');
+            nextAsm.push({ kind: 'hacktest', content, name });
+          }
+        } catch {
+          if (editorDomain === 'hdl') nextHdl.push({ kind: 'hdltest', content, name });
+          else nextAsm.push({ kind: 'hacktest', content, name });
+        }
+      } else if (lower.endsWith('.tst')) {
+        const target = pairedScriptDomain ?? editorDomain;
+        setEditorDomain(target);
+        setAppMode('workbench');
+        if (target === 'hdl') nextHdl.push({ kind: 'tst', content, name });
+        else nextAsm.push({ kind: 'tst', content, name });
+      } else if (lower.endsWith('.cmp')) {
+        const target = pairedScriptDomain ?? editorDomain;
+        setEditorDomain(target);
+        setAppMode('workbench');
+        if (target === 'hdl') nextHdl.push({ kind: 'cmp', content, name });
+        else nextAsm.push({ kind: 'cmp', content, name });
+      }
+    }
+
+    if (nextHdl.length > 0) setHdlDrops((prev) => [...prev, ...nextHdl]);
+    if (nextAsm.length > 0) setAsmDrops((prev) => [...prev, ...nextAsm]);
+  };
+
+  const activeHdlLevel =
+    loadedPack?.hdl?.levels.find((l) => l.id === selectedHdlLevelId) ?? null;
+  const activeAsmLevel =
+    loadedPack?.asm?.levels.find((l) => l.id === selectedAsmLevelId) ?? null;
+
+  const navigatePackLevel = (domain: 'hdl' | 'asm', delta: -1 | 1) => {
+    const levels = domain === 'hdl' ? loadedPack?.hdl?.levels : loadedPack?.asm?.levels;
+    if (!levels || levels.length === 0) return;
+    const currentId = domain === 'hdl' ? selectedHdlLevelId : selectedAsmLevelId;
+    const idx = levels.findIndex((l) => l.id === currentId);
+    if (idx === -1) return;
+    const nextIdx = idx + delta;
+    if (nextIdx >= 0 && nextIdx < levels.length) {
+      if (domain === 'hdl') setSelectedHdlLevelId(levels[nextIdx].id);
+      else setSelectedAsmLevelId(levels[nextIdx].id);
+    }
+  };
+
+  const brandTitle =
+    appMode === 'pack' && loadedPack?.ui.appTitleOverride
+      ? loadedPack.ui.appTitleOverride
+      : 'HackLab Studio';
+
+  return (
+    <div
+      className="flex h-screen flex-col bg-slate-950 text-slate-100"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragActive(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragActive(false);
+      }}
+      onDrop={handleGlobalDrop}
+    >
+      {/* Top Navigation Bar */}
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 bg-slate-900/95 px-4 py-2.5">
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-emerald-500 to-sky-500 text-slate-950 shadow-sm">
+              <Terminal className="h-4 w-4 stroke-[2.5]" />
+            </div>
+            <div>
+              <div className="text-sm leading-tight font-bold tracking-tight text-slate-100">
+                {brandTitle}
+              </div>
+              <div className="text-[10px] text-slate-400">Unified HDL &amp; 16-Bit ASM IDE</div>
+            </div>
+          </div>
+
+          {/* Primary Editor Switch: ALWAYS visible (HDL <-> ASM) */}
+          <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setEditorDomain('hdl')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-semibold transition ${
+                editorDomain === 'hdl'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              HDL
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditorDomain('asm')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-semibold transition ${
+                editorDomain === 'asm'
+                  ? 'bg-sky-600 text-white shadow-xs'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Cpu className="h-3.5 w-3.5" />
+              ASM
+            </button>
+          </div>
+
+          {/* Secondary Mode Switch: HIDDEN when no pack is loaded; reveals ONLY after importing a .dev pack */}
+          {loadedPack && (
+            <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setAppMode('workbench')}
+                className={`rounded-md px-3 py-1 font-medium transition ${
+                  appMode === 'workbench'
+                    ? 'bg-slate-700 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Workbench
+              </button>
+              <button
+                type="button"
+                onClick={() => setAppMode('pack')}
+                className={`rounded-md px-3 py-1 font-medium transition ${
+                  appMode === 'pack'
+                    ? 'bg-violet-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {loadedPack.ui.modeLabel}
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setShowHelp(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+          >
+            <BookOpen className="h-3.5 w-3.5 text-emerald-400" />
+            Cheatsheet
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowSettings(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+          >
+            <Settings className="h-3.5 w-3.5 text-slate-300" />
+            Settings
+          </button>
+        </div>
+      </header>
+
+      {/* Main Workspace */}
+      <main className="relative min-h-0 flex-1 overflow-hidden">
+        {appMode === 'workbench' || !loadedPack ? (
+          editorDomain === 'hdl' ? (
+            <HdlWorkbench
+              fontSize={settings.fontSize}
+              numberFormat={settings.numberFormat}
+              onChangeNumberFormat={(fmt) => setSettings((s) => ({ ...s, numberFormat: fmt }))}
+              externalDrops={hdlDrops}
+              onConsumeExternalDrops={() => setHdlDrops([])}
+              demoTrigger={hdlDemoTrigger}
+            />
+          ) : (
+            <AsmWorkbench
+              fontSize={settings.fontSize}
+              numberFormat={settings.numberFormat}
+              onChangeNumberFormat={(fmt) => setSettings((s) => ({ ...s, numberFormat: fmt }))}
+              externalDrops={asmDrops}
+              onConsumeExternalDrops={() => setAsmDrops([])}
+              demoTrigger={asmDemoTrigger}
+            />
+          )
+        ) : editorDomain === 'hdl' ? (
+          activeHdlLevel ? (
+            <StoryHdlWorkspace
+              pack={loadedPack}
+              level={activeHdlLevel}
+              progress={hdlProgress[activeHdlLevel.id]}
+              fontSize={settings.fontSize}
+              numberFormat={settings.numberFormat}
+              onChangeNumberFormat={(fmt) => setSettings((s) => ({ ...s, numberFormat: fmt }))}
+              onSaveProgress={(id, next) => handleSaveProgress('hdl', id, next)}
+              onBack={() => setSelectedHdlLevelId(null)}
+              onNavigateLevel={(d) => navigatePackLevel('hdl', d)}
+            />
+          ) : (
+            <StoryLevelSelect
+              domain="hdl"
+              pack={loadedPack}
+              progress={hdlProgress}
+              progressiveLock={settings.progressiveLock}
+              onToggleProgressiveLock={(v) => setSettings((s) => ({ ...s, progressiveLock: v }))}
+              onSelectLevel={(id) => setSelectedHdlLevelId(id)}
+            />
+          )
+        ) : activeAsmLevel ? (
+          <StoryAsmWorkspace
+            pack={loadedPack}
+            level={activeAsmLevel}
+            progress={asmProgress[activeAsmLevel.id]}
+            fontSize={settings.fontSize}
+            numberFormat={settings.numberFormat}
+            onChangeNumberFormat={(fmt) => setSettings((s) => ({ ...s, numberFormat: fmt }))}
+            onSaveProgress={(id, next) => handleSaveProgress('asm', id, next)}
+            onBack={() => setSelectedAsmLevelId(null)}
+            onNavigateLevel={(d) => navigatePackLevel('asm', d)}
+          />
+        ) : (
+          <StoryLevelSelect
+            domain="asm"
+            pack={loadedPack}
+            progress={asmProgress}
+            progressiveLock={settings.progressiveLock}
+            onToggleProgressiveLock={(v) => setSettings((s) => ({ ...s, progressiveLock: v }))}
+            onSelectLevel={(id) => setSelectedAsmLevelId(id)}
+          />
+        )}
+
+        {/* Drag-and-Drop Overlay */}
+        {dragActive && (
+          <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center border-2 border-dashed border-emerald-400 bg-slate-950/85 backdrop-blur-xs">
+            <div className="rounded-xl border border-emerald-500/40 bg-slate-900 px-6 py-4 text-center shadow-2xl">
+              <div className="text-sm font-bold text-emerald-300">Drop Files to Load</div>
+              <div className="mt-1 text-xs text-slate-400">
+                Supports .hdl, .asm, .tst, .cmp, .hacktest, .hdltest, .json, and .hack
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Neutral Footer Disclaimer */}
+      <footer className="border-t border-slate-800/90 bg-slate-950 px-4 py-1.5 text-center text-[11px] text-slate-500">
+        Independent open-source educational hardware description &amp; 16-bit assembly simulator and automated test runner.
+      </footer>
+
+      {showHelp && (
+        <HelpModal
+          initialTab={editorDomain}
+          onClose={() => setShowHelp(false)}
+          onLoadVanillaHdlDemo={() => {
+            setEditorDomain('hdl');
+            setAppMode('workbench');
+            setHdlDemoTrigger((t) => t + 1);
+          }}
+          onLoadVanillaAsmDemo={() => {
+            setEditorDomain('asm');
+            setAppMode('workbench');
+            setAsmDemoTrigger((t) => t + 1);
+          }}
+        />
+      )}
+
+      {showSettings && (
+        <SettingsModal
+          settings={settings}
+          onUpdateSettings={setSettings}
+          loadedPack={loadedPack}
+          onImportPackFile={handleImportPackFile}
+          onRemovePack={handleRemovePack}
+          packError={packError}
+          packNotice={packNotice}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+export default App;
