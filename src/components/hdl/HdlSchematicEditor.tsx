@@ -24,8 +24,10 @@ import {
 import {
   autoLayoutSchematic,
   buildCustomChipSpecMap,
+  extractGraphPinPositions,
   formatSlice,
   getNodeDimensions,
+  getTerminalDimensions,
   NODE_HEADER_H,
   NODE_PIN_OFFSET_Y,
   NODE_PIN_ROW_H,
@@ -36,7 +38,13 @@ import {
   SchematicEndpoint,
   SchematicGraph,
   SchematicNode,
+  SchematicPinPositions,
+  SchematicPosition,
   schematicToHdl,
+  TERMINAL_HEIGHT,
+  TERMINAL_IN_X,
+  TERMINAL_ROW_GAP,
+  TERMINAL_TOP_Y,
 } from '../../core/hdl/schematic';
 import { formatChipSignature, STANDARD_CHIPS } from '../../core/hdl/standardChips';
 import { BusSlice, PinDef, STANDARD_CHIP_NAMES, StandardChipName } from '../../core/hdl/types';
@@ -48,8 +56,15 @@ export interface HdlSchematicHandle {
 interface HdlSchematicEditorProps {
   graph: SchematicGraph;
   onGraphEdit: (nextGraph: SchematicGraph, nextHdl: string) => void;
-  onVisualMove?: (nextGraph: SchematicGraph, positions: Record<string, { x: number; y: number }>) => void;
-  onPositionsChange?: (positions: Record<string, { x: number; y: number }>) => void;
+  onVisualMove?: (
+    nextGraph: SchematicGraph,
+    positions: Record<string, SchematicPosition>,
+    pinPositions: SchematicPinPositions
+  ) => void;
+  onPositionsChange?: (
+    positions: Record<string, SchematicPosition>,
+    pinPositions: SchematicPinPositions
+  ) => void;
   onRunShortcut?: () => void;
   editableHeader: boolean;
   allowedParts?: StandardChipName[];
@@ -97,8 +112,16 @@ interface SlicePromptState {
   anchorY: number;
 }
 
+interface PinEditorModalState {
+  mode: 'add' | 'edit';
+  kind: 'in' | 'out';
+  originalName?: string;
+}
+
 type ActiveInteraction =
   | { kind: 'node'; id: string; offsetX: number; offsetY: number }
+  | { kind: 'inPin'; pin: string; offsetX: number; offsetY: number }
+  | { kind: 'outPin'; pin: string; offsetX: number; offsetY: number }
   | { kind: 'pan'; startClientX: number; startClientY: number; origPanX: number; origPanY: number }
   | null;
 
@@ -116,24 +139,65 @@ const PALETTE_GROUPS: Array<{ title: string; chips: StandardChipName[] }> = [
   { title: 'System', chips: ['Memory', 'CPU', 'Computer'] },
 ];
 
-const RAIL_PIN_H = 34;
-const RAIL_TOP_Y = 56;
-const IN_RAIL_X = 20;
-const IN_RAIL_W = 132;
-const OUT_RAIL_W = 132;
-
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 2.5;
 const WIRE_DRAG_THRESHOLD_PX = 5;
 const PORT_SNAP_SCREEN_PX = 18;
 const PORT_HIT_RADIUS = 13;
 
-function getRailPinY(idx: number): number {
-  return RAIL_TOP_Y + idx * RAIL_PIN_H + 14;
-}
-
 function getPartPinY(idx: number): number {
   return NODE_HEADER_H + idx * NODE_PIN_ROW_H + NODE_PIN_OFFSET_Y;
+}
+
+function getDefaultOutColumnX(
+  graph: SchematicGraph,
+  customSpecs: Record<string, SchematicChipSpec>
+): number {
+  let maxRight = 480;
+  for (const n of graph.nodes) {
+    const spec = resolveSchematicChipSpec(n.partName, customSpecs);
+    const dims = getNodeDimensions(spec);
+    if (n.x + dims.width + 96 > maxRight) maxRight = n.x + dims.width + 96;
+  }
+  return maxRight;
+}
+
+function resolveInPinPos(graph: SchematicGraph, pinName: string, idx: number): SchematicPosition {
+  return (
+    graph.inPositions?.[pinName] ?? {
+      x: TERMINAL_IN_X,
+      y: TERMINAL_TOP_Y + idx * (TERMINAL_HEIGHT + TERMINAL_ROW_GAP),
+    }
+  );
+}
+
+function resolveOutPinPos(
+  graph: SchematicGraph,
+  pinName: string,
+  idx: number,
+  defaultOutX: number
+): SchematicPosition {
+  return (
+    graph.outPositions?.[pinName] ?? {
+      x: defaultOutX,
+      y: TERMINAL_TOP_Y + idx * (TERMINAL_HEIGHT + TERMINAL_ROW_GAP),
+    }
+  );
+}
+
+function buildResolvedPinPositions(
+  graph: SchematicGraph,
+  defaultOutX: number
+): SchematicPinPositions {
+  const inMap: Record<string, SchematicPosition> = {};
+  graph.inputs.forEach((pin, idx) => {
+    inMap[pin.name] = { ...resolveInPinPos(graph, pin.name, idx) };
+  });
+  const outMap: Record<string, SchematicPosition> = {};
+  graph.outputs.forEach((pin, idx) => {
+    outMap[pin.name] = { ...resolveOutPinPos(graph, pin.name, idx, defaultOutX) };
+  });
+  return { in: inMap, out: outMap };
 }
 
 function endpointIdentity(ep: SchematicEndpoint): string {
@@ -155,18 +219,24 @@ function isPortCompatible(a: PortDescriptor, b: PortDescriptor): boolean {
 function getPinPortPos(
   ep: SchematicEndpoint,
   graph: SchematicGraph,
-  outRailX: number,
+  defaultOutX: number,
   customSpecs: Record<string, SchematicChipSpec>
-): { x: number; y: number } | null {
+): SchematicPosition | null {
   if (ep.kind === 'chipIn') {
     const idx = graph.inputs.findIndex((p) => p.name === ep.pin);
     if (idx === -1) return null;
-    return { x: IN_RAIL_X + IN_RAIL_W, y: getRailPinY(idx) };
+    const pin = graph.inputs[idx];
+    const pos = resolveInPinPos(graph, pin.name, idx);
+    const dims = getTerminalDimensions(pin);
+    return { x: pos.x + dims.width, y: pos.y + dims.height / 2 };
   }
   if (ep.kind === 'chipOut') {
     const idx = graph.outputs.findIndex((p) => p.name === ep.pin);
     if (idx === -1) return null;
-    return { x: outRailX, y: getRailPinY(idx) };
+    const pin = graph.outputs[idx];
+    const pos = resolveOutPinPos(graph, pin.name, idx, defaultOutX);
+    const dims = getTerminalDimensions(pin);
+    return { x: pos.x, y: pos.y + dims.height / 2 };
   }
   if (ep.kind === 'partPin') {
     const node = graph.nodes.find((n) => n.id === ep.nodeId);
@@ -233,7 +303,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     const [pan, setPan] = useState({ x: 0, y: 0 });
     const [zoom, setZoom] = useState(1);
     const [isPanning, setIsPanning] = useState(false);
-    const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
+    const [draggingKey, setDraggingKey] = useState<string | null>(null);
 
     const [search, setSearch] = useState('');
     const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -243,16 +313,16 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     const [toast, setToast] = useState<string | null>(null);
     const [editingWireEdgeId, setEditingWireEdgeId] = useState<string | null>(null);
     const [wireRenameDraft, setWireRenameDraft] = useState('');
-    const [addPinKind, setAddPinKind] = useState<'in' | 'out' | null>(null);
-    const [newPinName, setNewPinName] = useState('');
-    const [newPinWidth, setNewPinWidth] = useState('1');
+    const [pinModal, setPinModal] = useState<PinEditorModalState | null>(null);
+    const [pinNameDraft, setPinNameDraft] = useState('');
+    const [pinWidthDraft, setPinWidthDraft] = useState('1');
 
     // Local Undo / Redo stacks for schematic mutations
     const [undoStack, setUndoStack] = useState<SchematicGraph[]>([]);
     const [redoStack, setRedoStack] = useState<SchematicGraph[]>([]);
     const placeStaggerRef = useRef(0);
 
-    // Ref-backed transform & latest mutable callbacks so window pointer/wheel listeners never suffer stale closures
+    // Ref-backed transform & mutable callbacks so window pointer/wheel listeners never suffer stale closures
     const transformRef = useRef({ panX: 0, panY: 0, zoom: 1 });
     const interactionRef = useRef<ActiveInteraction>(null);
     const pendingWireRef = useRef<PendingWire | null>(null);
@@ -281,6 +351,12 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
     const customSpecs = useMemo(() => buildCustomChipSpecMap(customChips), [customChips]);
     const edgeWireNames = useMemo(() => resolveEdgeWireNames(graph, customChips), [graph, customChips]);
+    const defaultOutX = useMemo(
+      () => getDefaultOutColumnX(graph, customSpecs),
+      [graph, customSpecs]
+    );
+    const defaultOutXRef = useRef(defaultOutX);
+    defaultOutXRef.current = defaultOutX;
 
     const partCounts = useMemo(() => {
       const counts: Record<string, number> = {};
@@ -288,37 +364,31 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       return counts;
     }, [graph.nodes]);
 
-    const outRailX = useMemo(() => {
-      let maxRight = 540;
-      for (const n of graph.nodes) {
-        const spec = resolveSchematicChipSpec(n.partName, customSpecs);
-        const dims = getNodeDimensions(spec);
-        if (n.x + dims.width + 110 > maxRight) maxRight = n.x + dims.width + 110;
-      }
-      return maxRight;
-    }, [graph.nodes, customSpecs]);
-
-    // Unified port registry sharing exact coordinates with rendered SVG ports & wires
+    // Unified port registry sharing exact coordinates with rendered SVG ports & Bezier wires
     const allPorts = useMemo<PortDescriptor[]>(() => {
       const ports: PortDescriptor[] = [];
       graph.inputs.forEach((pin, idx) => {
+        const pos = resolveInPinPos(graph, pin.name, idx);
+        const dims = getTerminalDimensions(pin);
         ports.push({
           key: `chipIn:${pin.name}`,
           side: 'source',
           endpoint: { kind: 'chipIn', pin: pin.name },
           width: pin.width,
-          x: IN_RAIL_X + IN_RAIL_W,
-          y: getRailPinY(idx),
+          x: pos.x + dims.width,
+          y: pos.y + dims.height / 2,
         });
       });
       graph.outputs.forEach((pin, idx) => {
+        const pos = resolveOutPinPos(graph, pin.name, idx, defaultOutX);
+        const dims = getTerminalDimensions(pin);
         ports.push({
           key: `chipOut:${pin.name}`,
           side: 'target',
           endpoint: { kind: 'chipOut', pin: pin.name },
           width: pin.width,
-          x: outRailX,
-          y: getRailPinY(idx),
+          x: pos.x,
+          y: pos.y + dims.height / 2,
         });
       });
       for (const node of graph.nodes) {
@@ -347,7 +417,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         });
       }
       return ports;
-    }, [graph, outRailX, customSpecs]);
+    }, [graph, defaultOutX, customSpecs]);
 
     const portByKey = useMemo(() => {
       const m = new Map<string, PortDescriptor>();
@@ -391,25 +461,28 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       };
     }, []);
 
-    const commitGraph = useCallback(
-      (nextGraph: SchematicGraph, pushHistory = true) => {
-        const curGraph = graphRef.current;
-        if (pushHistory) {
-          setUndoStack((prev) => [...prev.slice(-39), curGraph]);
-          setRedoStack([]);
-        }
-        const posMap: Record<string, { x: number; y: number }> = {};
-        for (const n of nextGraph.nodes) posMap[n.id] = { x: n.x, y: n.y };
-        onPositionsChangeRef.current?.(posMap);
-        graphRef.current = nextGraph;
-        const hdl = schematicToHdl(nextGraph, customChipsRef.current);
-        onGraphEditRef.current(nextGraph, hdl);
-      },
-      []
-    );
+    const commitGraph = useCallback((nextGraph: SchematicGraph, pushHistory = true) => {
+      const curGraph = graphRef.current;
+      if (pushHistory) {
+        setUndoStack((prev) => [...prev.slice(-39), curGraph]);
+        setRedoStack([]);
+      }
+      const posMap: Record<string, SchematicPosition> = {};
+      for (const n of nextGraph.nodes) posMap[n.id] = { x: n.x, y: n.y };
+      const pinPosMap = buildResolvedPinPositions(nextGraph, defaultOutXRef.current);
+      const graphWithPins: SchematicGraph = {
+        ...nextGraph,
+        inPositions: pinPosMap.in,
+        outPositions: pinPosMap.out,
+      };
+      onPositionsChangeRef.current?.(posMap, pinPosMap);
+      graphRef.current = graphWithPins;
+      const hdl = schematicToHdl(graphWithPins, customChipsRef.current);
+      onGraphEditRef.current(graphWithPins, hdl);
+    }, []);
 
     const placeNode = useCallback(
-      (partName: string, coords?: { x: number; y: number }) => {
+      (partName: string, coords?: SchematicPosition) => {
         const curGraph = graphRef.current;
         if (maxPartInstances && partName in maxPartInstances) {
           const limit = maxPartInstances[partName as StandardChipName];
@@ -436,7 +509,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
           if (rect && rect.width > 0 && rect.height > 0) {
             const centerWorldX = (rect.width * 0.45 - panX) / curZoom;
             const centerWorldY = (rect.height * 0.35 - panY) / curZoom;
-            x = Math.max(IN_RAIL_X + IN_RAIL_W + 40, centerWorldX - 75 + stagger);
+            x = Math.max(180, centerWorldX - 75 + stagger);
             y = Math.max(40, centerWorldY - 30 + stagger);
           } else {
             x = 240 + stagger;
@@ -470,7 +543,18 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       setPendingWireSync(null);
       setSlicePrompt(null);
       setEditingWireEdgeId(null);
-      commitGraph(prev, false);
+      setPinModal(null);
+      // Preserve current user-dragged IN/OUT pin positions for any pins still present in prev
+      const curPins = extractGraphPinPositions(graphRef.current);
+      const mergedIn: Record<string, SchematicPosition> = { ...(prev.inPositions ?? {}) };
+      for (const pin of prev.inputs) {
+        if (curPins.in[pin.name]) mergedIn[pin.name] = curPins.in[pin.name];
+      }
+      const mergedOut: Record<string, SchematicPosition> = { ...(prev.outPositions ?? {}) };
+      for (const pin of prev.outputs) {
+        if (curPins.out[pin.name]) mergedOut[pin.name] = curPins.out[pin.name];
+      }
+      commitGraph({ ...prev, inPositions: mergedIn, outPositions: mergedOut }, false);
     }, [undoStack, commitGraph, setPendingWireSync]);
 
     const handleRedo = useCallback(() => {
@@ -481,7 +565,17 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       setPendingWireSync(null);
       setSlicePrompt(null);
       setEditingWireEdgeId(null);
-      commitGraph(next, false);
+      setPinModal(null);
+      const curPins = extractGraphPinPositions(graphRef.current);
+      const mergedIn: Record<string, SchematicPosition> = { ...(next.inPositions ?? {}) };
+      for (const pin of next.inputs) {
+        if (curPins.in[pin.name]) mergedIn[pin.name] = curPins.in[pin.name];
+      }
+      const mergedOut: Record<string, SchematicPosition> = { ...(next.outPositions ?? {}) };
+      for (const pin of next.outputs) {
+        if (curPins.out[pin.name]) mergedOut[pin.name] = curPins.out[pin.name];
+      }
+      commitGraph({ ...next, inPositions: mergedIn, outPositions: mergedOut }, false);
     }, [redoStack, commitGraph, setPendingWireSync]);
 
     const handleDeleteSelection = useCallback(() => {
@@ -523,12 +617,12 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         }
 
         if (e.key === 'Escape') {
-          if (pendingWireRef.current || slicePrompt || editingWireEdgeId || addPinKind) {
+          if (pendingWireRef.current || slicePrompt || editingWireEdgeId || pinModal) {
             e.preventDefault();
             setPendingWireSync(null);
             setSlicePrompt(null);
             setEditingWireEdgeId(null);
-            setAddPinKind(null);
+            setPinModal(null);
           }
           return;
         }
@@ -560,7 +654,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       selectedEdgeId,
       slicePrompt,
       editingWireEdgeId,
-      addPinKind,
+      pinModal,
       handleDeleteSelection,
       handleUndo,
       handleRedo,
@@ -579,8 +673,8 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         if (!rect || rect.width === 0 || rect.height === 0) return;
 
         let deltaY = e.deltaY;
-        if (e.deltaMode === 1) deltaY *= 32; // DOM_DELTA_LINE
-        else if (e.deltaMode === 2) deltaY *= 300; // DOM_DELTA_PAGE
+        if (e.deltaMode === 1) deltaY *= 32;
+        else if (e.deltaMode === 2) deltaY *= 300;
 
         const clampedDelta = Math.max(-240, Math.min(240, deltaY));
         const zoomFactor = Math.exp(-clampedDelta * 0.0018);
@@ -610,7 +704,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         const srcId = endpointIdentity(source);
         const tgtId = endpointIdentity(target);
 
-        // Avoid duplicate identical connections
         const alreadyExists = curGraph.edges.some(
           (e) => endpointIdentity(e.source) === srcId && endpointIdentity(e.target) === tgtId
         );
@@ -624,7 +717,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
         const targetSliceStr = target.kind !== 'const' ? formatSlice(target.slice) : '';
 
-        // Replace existing driver targeting the exact same pin + slice
         const filtered = curGraph.edges.filter((e) => {
           if (target.kind === 'partPin' && e.target.kind === 'partPin') {
             if (e.target.nodeId === target.nodeId && e.target.pin === target.pin) {
@@ -669,7 +761,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         tgt: PortDescriptor,
         clientPos?: { clientX: number; clientY: number }
       ) => {
-        // HDL wiring guardrail: disallow direct chipIn -> chipOut wires
         if (src.endpoint.kind === 'chipIn' && tgt.endpoint.kind === 'chipOut') {
           showToast('HDL requires at least one part between IN and OUT pins.');
           return;
@@ -678,7 +769,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
           addConnectionEdge(src.endpoint, tgt.endpoint);
           return;
         }
-        // Width mismatch -> open clamped inline slice picker on the wider pin
         const sliceOn = src.width > tgt.width ? 'source' : 'target';
         const wideWidth = Math.max(src.width, tgt.width);
         const narrowWidth = Math.min(src.width, tgt.width);
@@ -730,8 +820,26 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       []
     );
 
-    // Window-level pointer tracking for node dragging, panning, and unified drag/click wiring
+    // Window-level pointer tracking for gate dragging, IN/OUT terminal dragging, panning, and drag/click wiring
     useEffect(() => {
+      const emitVisualUpdate = (nextGraph: SchematicGraph) => {
+        const posMap: Record<string, SchematicPosition> = {};
+        for (const n of nextGraph.nodes) posMap[n.id] = { x: n.x, y: n.y };
+        const pinPosMap = buildResolvedPinPositions(nextGraph, defaultOutXRef.current);
+        const fullNext: SchematicGraph = {
+          ...nextGraph,
+          inPositions: pinPosMap.in,
+          outPositions: pinPosMap.out,
+        };
+        graphRef.current = fullNext;
+        onPositionsChangeRef.current?.(posMap, pinPosMap);
+        if (onVisualMoveRef.current) {
+          onVisualMoveRef.current(fullNext, posMap, pinPosMap);
+        } else {
+          onGraphEditRef.current(fullNext, schematicToHdl(fullNext, customChipsRef.current));
+        }
+      };
+
       const handlePointerMove = (e: PointerEvent) => {
         const active = interactionRef.current;
         if (active?.kind === 'node') {
@@ -745,16 +853,41 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
           const nextNodes = curGraph.nodes.map((n) =>
             n.id === active.id ? { ...n, x: nx, y: ny } : n
           );
-          const posMap: Record<string, { x: number; y: number }> = {};
-          for (const n of nextNodes) posMap[n.id] = { x: n.x, y: n.y };
-          const nextGraph: SchematicGraph = { ...curGraph, nodes: nextNodes };
-          graphRef.current = nextGraph;
-          onPositionsChangeRef.current?.(posMap);
-          if (onVisualMoveRef.current) {
-            onVisualMoveRef.current(nextGraph, posMap);
-          } else {
-            onGraphEditRef.current(nextGraph, schematicToHdl(nextGraph, customChipsRef.current));
-          }
+          emitVisualUpdate({ ...curGraph, nodes: nextNodes });
+          return;
+        }
+
+        if (active?.kind === 'inPin') {
+          const pt = clientToCanvas(e.clientX, e.clientY);
+          const nx = Math.round(pt.x - active.offsetX);
+          const ny = Math.round(pt.y - active.offsetY);
+          const curGraph = graphRef.current;
+          const curPinPos = buildResolvedPinPositions(curGraph, defaultOutXRef.current);
+          const prev = curPinPos.in[active.pin];
+          if (prev && prev.x === nx && prev.y === ny) return;
+
+          emitVisualUpdate({
+            ...curGraph,
+            inPositions: { ...curPinPos.in, [active.pin]: { x: nx, y: ny } },
+            outPositions: curPinPos.out,
+          });
+          return;
+        }
+
+        if (active?.kind === 'outPin') {
+          const pt = clientToCanvas(e.clientX, e.clientY);
+          const nx = Math.round(pt.x - active.offsetX);
+          const ny = Math.round(pt.y - active.offsetY);
+          const curGraph = graphRef.current;
+          const curPinPos = buildResolvedPinPositions(curGraph, defaultOutXRef.current);
+          const prev = curPinPos.out[active.pin];
+          if (prev && prev.x === nx && prev.y === ny) return;
+
+          emitVisualUpdate({
+            ...curGraph,
+            inPositions: curPinPos.in,
+            outPositions: { ...curPinPos.out, [active.pin]: { x: nx, y: ny } },
+          });
           return;
         }
 
@@ -787,7 +920,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         if (interactionRef.current) {
           interactionRef.current = null;
           setIsPanning(false);
-          setDraggingNodeId(null);
+          setDraggingKey(null);
         }
 
         const pw = pendingWireRef.current;
@@ -797,7 +930,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
             Math.hypot(e.clientX - pw.startClientX, e.clientY - pw.startClientY) >=
               WIRE_DRAG_THRESHOLD_PX;
           const pt = clientToCanvas(e.clientX, e.clientY);
-          // Check opposite-side port at drop position (including chipIn<->chipOut so guardrail toast displays)
           const dropPort =
             findNearestPort(pw.origin, pt.x, pt.y, transformRef.current.zoom, false) ??
             pw.hoveredTarget;
@@ -811,7 +943,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
               clientY: e.clientY,
             });
           } else if (!moved) {
-            // Short click (< 5px movement) -> transition seamlessly into click-to-wire mode
             setPendingWireSync({
               ...pw,
               phase: 'click',
@@ -820,7 +951,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
               hoveredTarget: null,
             });
           } else {
-            // Released drag on empty canvas or incompatible same-side port -> cancel cleanly
             setPendingWireSync(null);
           }
         }
@@ -830,7 +960,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         if (interactionRef.current) {
           interactionRef.current = null;
           setIsPanning(false);
-          setDraggingNodeId(null);
+          setDraggingKey(null);
         }
         if (pendingWireRef.current?.phase === 'drag') {
           setPendingWireSync(null);
@@ -866,24 +996,21 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
       setSlicePrompt(null);
       setEditingWireEdgeId(null);
-      setAddPinKind(null);
+      setPinModal(null);
 
       const active = pendingWireRef.current;
       if (active) {
         if (active.origin.key === port.key) {
-          // Clicking same origin port cancels active wiring
           setPendingWireSync(null);
           return;
         }
         if (active.origin.side !== port.side) {
-          // Complete click-to-wire connection in either direction
           const src = port.side === 'source' ? port : active.origin;
           const tgt = port.side === 'target' ? port : active.origin;
           setPendingWireSync(null);
           finalizeWireConnection(src, tgt, { clientX: e.clientX, clientY: e.clientY });
           return;
         }
-        // Clicked a different port on the same side -> re-anchor wiring on this port
       }
 
       setSelectedNodeId(null);
@@ -898,6 +1025,55 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         curY: port.y,
         hoveredTarget: null,
       });
+    };
+
+    const handleTerminalPointerDown = (
+      e: React.PointerEvent<SVGGElement>,
+      kind: 'in' | 'out',
+      pinName: string,
+      pos: SchematicPosition
+    ) => {
+      e.stopPropagation();
+      if (e.button === 2) {
+        if (pendingWireRef.current) {
+          e.preventDefault();
+          setPendingWireSync(null);
+        }
+        return;
+      }
+      if (e.button !== 0) return;
+      e.preventDefault();
+
+      setSlicePrompt(null);
+      setEditingWireEdgeId(null);
+      setPinModal(null);
+
+      if (pendingWireRef.current) {
+        const pw = pendingWireRef.current;
+        const pt = clientToCanvas(e.clientX, e.clientY);
+        const snapped =
+          pw.hoveredTarget ??
+          findNearestPort(pw.origin, pt.x, pt.y, transformRef.current.zoom, false);
+        if (snapped && snapped.key !== pw.origin.key && snapped.side !== pw.origin.side) {
+          const src = snapped.side === 'source' ? snapped : pw.origin;
+          const tgt = snapped.side === 'target' ? snapped : pw.origin;
+          setPendingWireSync(null);
+          finalizeWireConnection(src, tgt, { clientX: e.clientX, clientY: e.clientY });
+          return;
+        }
+        setPendingWireSync(null);
+      }
+
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      const pt = clientToCanvas(e.clientX, e.clientY);
+      interactionRef.current = {
+        kind: kind === 'in' ? 'inPin' : 'outPin',
+        pin: pinName,
+        offsetX: pt.x - pos.x,
+        offsetY: pt.y - pos.y,
+      };
+      setDraggingKey(`${kind}:${pinName}`);
     };
 
     const handleTieOff = (nodeId: string, pin: string, value: 'true' | 'false') => {
@@ -921,7 +1097,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
           )
       );
       if (existingSame) {
-        // Clicking active 0/1 pill again cleanly unties the pin
         commitGraph({ ...curGraph, edges: filtered });
         return;
       }
@@ -981,7 +1156,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       const srcPin = edge.source.pin;
       const srcSliceStr = formatSlice(edge.source.slice);
 
-      // Update all fan-out edges sharing the exact same source output slice
       const nextEdges = curGraph.edges.map((e) => {
         if (
           e.source.kind === 'partPin' &&
@@ -1015,12 +1189,13 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
     const handleAutoLayout = () => {
       const laid = autoLayoutSchematic(graphRef.current, customChipsRef.current);
-      const posMap: Record<string, { x: number; y: number }> = {};
+      const posMap: Record<string, SchematicPosition> = {};
       for (const n of laid.nodes) posMap[n.id] = { x: n.x, y: n.y };
+      const pinPosMap = extractGraphPinPositions(laid);
       graphRef.current = laid;
-      onPositionsChangeRef.current?.(posMap);
+      onPositionsChangeRef.current?.(posMap, pinPosMap);
       if (onVisualMoveRef.current) {
-        onVisualMoveRef.current(laid, posMap);
+        onVisualMoveRef.current(laid, posMap, pinPosMap);
       } else {
         onGraphEditRef.current(laid, schematicToHdl(laid, customChipsRef.current));
       }
@@ -1029,56 +1204,191 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
     const handleFitView = () => {
       const rect = svgRef.current?.getBoundingClientRect();
-      if (!rect) return;
+      if (!rect || rect.width === 0 || rect.height === 0) return;
       const curGraph = graphRef.current;
-      const totalW = outRailX + OUT_RAIL_W + 40;
-      let maxH = Math.max(curGraph.inputs.length, curGraph.outputs.length, 2) * RAIL_PIN_H + 100;
+      const curDefaultOutX = getDefaultOutColumnX(curGraph, customSpecs);
+
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+
+      const includeBox = (x: number, y: number, w: number, h: number) => {
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x + w > maxX) maxX = x + w;
+        if (y + h > maxY) maxY = y + h;
+      };
+
+      curGraph.inputs.forEach((pin, idx) => {
+        const pos = resolveInPinPos(curGraph, pin.name, idx);
+        const dims = getTerminalDimensions(pin);
+        includeBox(pos.x, pos.y, dims.width, dims.height);
+      });
+      curGraph.outputs.forEach((pin, idx) => {
+        const pos = resolveOutPinPos(curGraph, pin.name, idx, curDefaultOutX);
+        const dims = getTerminalDimensions(pin);
+        includeBox(pos.x, pos.y, dims.width, dims.height);
+      });
       for (const n of curGraph.nodes) {
         const dims = getNodeDimensions(resolveSchematicChipSpec(n.partName, customSpecs));
-        if (n.y + dims.height + 50 > maxH) maxH = n.y + dims.height + 50;
+        includeBox(n.x, n.y, dims.width, dims.height);
       }
-      const nextZoom = Math.min(
-        1.25,
-        Math.max(MIN_ZOOM, Math.min(rect.width / totalW, rect.height / maxH))
-      );
-      const roundedZoom = Number(nextZoom.toFixed(2));
-      const padX = Math.max(10, (rect.width - totalW * roundedZoom) / 2);
-      const padY = Math.max(10, (rect.height - maxH * roundedZoom) / 2);
-      updateTransform(padX, padY, roundedZoom);
+
+      if (!Number.isFinite(minX)) {
+        updateTransform(0, 0, 1);
+        return;
+      }
+
+      const margin = 36;
+      const contentW = Math.max(120, maxX - minX + margin * 2);
+      const contentH = Math.max(100, maxY - minY + margin * 2);
+      const rawZoom = Math.min(rect.width / contentW, rect.height / contentH);
+      const nextZoom = Number(Math.min(1.25, Math.max(MIN_ZOOM, rawZoom)).toFixed(2));
+      const nextPanX = (rect.width - (maxX - minX) * nextZoom) / 2 - minX * nextZoom;
+      const nextPanY = (rect.height - (maxY - minY) * nextZoom) / 2 - minY * nextZoom;
+      updateTransform(Math.round(nextPanX), Math.round(nextPanY), nextZoom);
     };
 
-    const handleAddHeaderPin = () => {
+    const openAddPinModal = (kind: 'in' | 'out') => {
+      setPendingWireSync(null);
+      setSlicePrompt(null);
+      setEditingWireEdgeId(null);
+      setPinModal({ mode: 'add', kind });
+      setPinNameDraft('');
+      setPinWidthDraft('1');
+    };
+
+    const openEditPinModal = (kind: 'in' | 'out', pin: PinDef) => {
+      setPendingWireSync(null);
+      setSlicePrompt(null);
+      setEditingWireEdgeId(null);
+      setPinModal({ mode: 'edit', kind, originalName: pin.name });
+      setPinNameDraft(pin.name);
+      setPinWidthDraft(String(pin.width));
+    };
+
+    const handleCommitPinModal = () => {
+      if (!pinModal) return;
       const curGraph = graphRef.current;
-      const name = newPinName.trim();
-      const width = Number(newPinWidth);
+      const name = pinNameDraft.trim();
+      const width = Number(pinWidthDraft);
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name === 'true' || name === 'false') {
-        showToast('Enter a valid pin identifier.');
+        showToast('Enter a valid HDL pin identifier.');
         return;
       }
       if (!Number.isInteger(width) || width < 1 || width > 16) {
         showToast('Bus width must be between 1 and 16.');
         return;
       }
-      if (
-        curGraph.inputs.some((p) => p.name === name) ||
-        curGraph.outputs.some((p) => p.name === name)
-      ) {
+
+      const orig = pinModal.mode === 'edit' ? pinModal.originalName : undefined;
+      const nameTaken =
+        curGraph.inputs.some((p) => p.name === name && !(pinModal.kind === 'in' && p.name === orig)) ||
+        curGraph.outputs.some((p) => p.name === name && !(pinModal.kind === 'out' && p.name === orig));
+      if (nameTaken) {
         showToast(`Pin '${name}' already exists.`);
         return;
       }
-      const pin: PinDef = { name, width };
-      const nextGraph: SchematicGraph =
-        addPinKind === 'in'
-          ? { ...curGraph, inputs: [...curGraph.inputs, pin] }
-          : { ...curGraph, outputs: [...curGraph.outputs, pin] };
-      setAddPinKind(null);
-      setNewPinName('');
-      setNewPinWidth('1');
-      commitGraph(nextGraph);
+
+      const curPins = buildResolvedPinPositions(curGraph, defaultOutXRef.current);
+
+      if (pinModal.mode === 'add') {
+        const pin: PinDef = { name, width };
+        if (pinModal.kind === 'in') {
+          const existingCoords = curGraph.inputs.map((p, i) => resolveInPinPos(curGraph, p.name, i));
+          const nextPos: SchematicPosition =
+            existingCoords.length > 0
+              ? {
+                  x: existingCoords[existingCoords.length - 1].x,
+                  y: Math.max(...existingCoords.map((c) => c.y)) + TERMINAL_HEIGHT + TERMINAL_ROW_GAP,
+                }
+              : { x: TERMINAL_IN_X, y: TERMINAL_TOP_Y };
+          setPinModal(null);
+          commitGraph({
+            ...curGraph,
+            inputs: [...curGraph.inputs, pin],
+            inPositions: { ...curPins.in, [name]: nextPos },
+            outPositions: curPins.out,
+          });
+        } else {
+          const existingCoords = curGraph.outputs.map((p, i) =>
+            resolveOutPinPos(curGraph, p.name, i, defaultOutXRef.current)
+          );
+          const nextPos: SchematicPosition =
+            existingCoords.length > 0
+              ? {
+                  x: existingCoords[existingCoords.length - 1].x,
+                  y: Math.max(...existingCoords.map((c) => c.y)) + TERMINAL_HEIGHT + TERMINAL_ROW_GAP,
+                }
+              : { x: defaultOutXRef.current, y: TERMINAL_TOP_Y };
+          setPinModal(null);
+          commitGraph({
+            ...curGraph,
+            outputs: [...curGraph.outputs, pin],
+            inPositions: curPins.in,
+            outPositions: { ...curPins.out, [name]: nextPos },
+          });
+        }
+        return;
+      }
+
+      // Edit existing pin (rename and/or resize) while preserving its dragged position & incident wires
+      if (!orig) return;
+      const nextInputs =
+        pinModal.kind === 'in'
+          ? curGraph.inputs.map((p) => (p.name === orig ? { name, width } : p))
+          : curGraph.inputs;
+      const nextOutputs =
+        pinModal.kind === 'out'
+          ? curGraph.outputs.map((p) => (p.name === orig ? { name, width } : p))
+          : curGraph.outputs;
+
+      const nextInPos = { ...curPins.in };
+      const nextOutPos = { ...curPins.out };
+      if (pinModal.kind === 'in' && name !== orig) {
+        if (nextInPos[orig]) {
+          nextInPos[name] = nextInPos[orig];
+          delete nextInPos[orig];
+        }
+      } else if (pinModal.kind === 'out' && name !== orig) {
+        if (nextOutPos[orig]) {
+          nextOutPos[name] = nextOutPos[orig];
+          delete nextOutPos[orig];
+        }
+      }
+
+      const nextEdges = curGraph.edges.map((e) => {
+        let source = e.source;
+        let target = e.target;
+        if (pinModal.kind === 'in' && source.kind === 'chipIn' && source.pin === orig) {
+          source = { ...source, pin: name };
+        }
+        if (pinModal.kind === 'out' && target.kind === 'chipOut' && target.pin === orig) {
+          target = { ...target, pin: name };
+        }
+        return source === e.source && target === e.target ? e : { ...e, source, target };
+      });
+
+      setPinModal(null);
+      commitGraph({
+        ...curGraph,
+        inputs: nextInputs,
+        outputs: nextOutputs,
+        edges: nextEdges,
+        inPositions: nextInPos,
+        outPositions: nextOutPos,
+      });
     };
 
     const handleRemoveHeaderPin = (kind: 'in' | 'out', name: string) => {
       const curGraph = graphRef.current;
+      const curPins = buildResolvedPinPositions(curGraph, defaultOutXRef.current);
+      const nextInPos = { ...curPins.in };
+      const nextOutPos = { ...curPins.out };
+      if (kind === 'in') delete nextInPos[name];
+      else delete nextOutPos[name];
+
       const nextGraph: SchematicGraph = {
         ...curGraph,
         inputs: kind === 'in' ? curGraph.inputs.filter((p) => p.name !== name) : curGraph.inputs,
@@ -1088,10 +1398,13 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
           if (kind === 'out' && e.target.kind === 'chipOut' && e.target.pin === name) return false;
           return true;
         }),
+        inPositions: nextInPos,
+        outPositions: nextOutPos,
       };
       setPendingWireSync(null);
       setSlicePrompt(null);
       setEditingWireEdgeId(null);
+      setPinModal(null);
       setSelectedEdgeId(null);
       commitGraph(nextGraph);
     };
@@ -1178,7 +1491,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       );
     };
 
-    // Palette items filtered by allowedParts + search query
     const query = search.trim().toLowerCase();
     const customPartNames = useMemo(
       () => (allowedParts ? [] : Object.keys(customChips ?? {})),
@@ -1189,7 +1501,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       return allowedParts.filter((n) => n.toLowerCase().includes(query));
     }, [allowedParts, query]);
 
-    // Preview Bezier path oriented cleanly from source -> target regardless of starting end
     const previewWirePath = useMemo(() => {
       if (!pendingWire) return null;
       if (pendingWire.origin.side === 'source') {
@@ -1214,7 +1525,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/75 px-3 py-1.5 text-[11px]">
           <div className="flex flex-wrap items-center gap-1.5">
             {editableHeader ? (
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-1.5">
                 <span className="text-slate-500">CHIP</span>
                 <input
                   type="text"
@@ -1225,6 +1536,22 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                   }}
                   className="w-28 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono-code font-semibold text-emerald-300 focus:border-emerald-500 focus:outline-none"
                 />
+                <button
+                  type="button"
+                  onClick={() => openAddPinModal('in')}
+                  title="Add Chip IN terminal"
+                  className="inline-flex items-center gap-0.5 rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 font-medium text-sky-300 hover:bg-sky-500/20"
+                >
+                  <Plus className="h-3 w-3" /> IN
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openAddPinModal('out')}
+                  title="Add Chip OUT terminal"
+                  className="inline-flex items-center gap-0.5 rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 font-medium text-emerald-300 hover:bg-emerald-500/20"
+                >
+                  <Plus className="h-3 w-3" /> OUT
+                </button>
               </div>
             ) : (
               <span className="font-mono-code font-semibold text-emerald-300">
@@ -1255,7 +1582,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
             <button
               type="button"
               onClick={handleAutoLayout}
-              title="Auto-Layout gates left-to-right"
+              title="Auto-Layout IN, gates, and OUT columns"
               className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-200 hover:bg-slate-700"
             >
               <LayoutGrid className="h-3 w-3 text-sky-400" /> Auto-Layout
@@ -1434,11 +1761,9 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
               className={`h-full w-full select-none ${
                 pendingWire
                   ? 'cursor-crosshair'
-                  : isPanning
+                  : isPanning || draggingKey
                     ? 'cursor-grabbing'
-                    : draggingNodeId
-                      ? 'cursor-move'
-                      : 'cursor-grab'
+                    : 'cursor-grab'
               }`}
               style={{ touchAction: 'none' }}
               onContextMenu={(e) => {
@@ -1481,7 +1806,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
                 setSlicePrompt(null);
                 setEditingWireEdgeId(null);
-                setAddPinKind(null);
+                setPinModal(null);
 
                 e.preventDefault();
                 if (e.button === 0) {
@@ -1508,239 +1833,11 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
               <rect width="100%" height="100%" fill="url(#hacklab-grid)" data-bg="1" />
 
               <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
-                {/* Left IN Rail */}
-                <g>
-                  <rect
-                    x={IN_RAIL_X}
-                    y={24}
-                    width={IN_RAIL_W}
-                    height={Math.max(76, graph.inputs.length * RAIL_PIN_H + 54)}
-                    rx={8}
-                    fill="#0f172a"
-                    stroke="#1e293b"
-                    strokeWidth={1.5}
-                  />
-                  <text
-                    x={IN_RAIL_X + 10}
-                    y={44}
-                    fill="#38bdf8"
-                    fontSize={11}
-                    fontWeight={700}
-                    fontFamily="ui-monospace, monospace"
-                    pointerEvents="none"
-                  >
-                    IN ({graph.inputs.length})
-                  </text>
-                  {editableHeader && (
-                    <g
-                      className="cursor-pointer"
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setPendingWireSync(null);
-                        setSlicePrompt(null);
-                        setEditingWireEdgeId(null);
-                        setAddPinKind('in');
-                        setNewPinName('');
-                        setNewPinWidth('1');
-                      }}
-                    >
-                      <rect
-                        x={IN_RAIL_X + IN_RAIL_W - 26}
-                        y={31}
-                        width={18}
-                        height={18}
-                        rx={4}
-                        fill="#1e293b"
-                      />
-                      <text
-                        x={IN_RAIL_X + IN_RAIL_W - 20}
-                        y={44}
-                        fill="#34d399"
-                        fontSize={13}
-                        pointerEvents="none"
-                      >
-                        +
-                      </text>
-                    </g>
-                  )}
-
-                  {graph.inputs.map((pin, idx) => {
-                    const cy = getRailPinY(idx);
-                    const port = portByKey.get(`chipIn:${pin.name}`);
-                    const isStart = Boolean(port && pendingWire?.origin.key === port.key);
-                    const isHovered = Boolean(port && pendingWire?.hoveredTarget?.key === port.key);
-                    return (
-                      <g key={pin.name}>
-                        <rect
-                          x={IN_RAIL_X + 8}
-                          y={cy - 11}
-                          width={IN_RAIL_W - 18}
-                          height={22}
-                          rx={5}
-                          fill="#020617"
-                          stroke={isStart || isHovered ? '#34d399' : '#334155'}
-                          strokeWidth={isStart || isHovered ? 1.5 : 1}
-                        />
-                        <text
-                          x={IN_RAIL_X + 15}
-                          y={cy + 4}
-                          fill="#e2e8f0"
-                          fontSize={11}
-                          fontFamily="ui-monospace, monospace"
-                          pointerEvents="none"
-                        >
-                          {pin.name}
-                          {pin.width > 1 ? `[${pin.width}]` : ''}
-                        </text>
-                        {editableHeader && (
-                          <text
-                            x={IN_RAIL_X + IN_RAIL_W - 24}
-                            y={cy + 4}
-                            fill="#64748b"
-                            fontSize={12}
-                            className="cursor-pointer hover:fill-rose-400"
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleRemoveHeaderPin('in', pin.name);
-                            }}
-                          >
-                            ×
-                          </text>
-                        )}
-                        {port &&
-                          renderPortTarget(
-                            port,
-                            IN_RAIL_X + IN_RAIL_W,
-                            cy,
-                            pin.width > 1 ? '#f59e0b' : '#38bdf8',
-                            6
-                          )}
-                      </g>
-                    );
-                  })}
-                </g>
-
-                {/* Right OUT Rail */}
-                <g>
-                  <rect
-                    x={outRailX}
-                    y={24}
-                    width={OUT_RAIL_W}
-                    height={Math.max(76, graph.outputs.length * RAIL_PIN_H + 54)}
-                    rx={8}
-                    fill="#0f172a"
-                    stroke="#1e293b"
-                    strokeWidth={1.5}
-                  />
-                  <text
-                    x={outRailX + 12}
-                    y={44}
-                    fill="#34d399"
-                    fontSize={11}
-                    fontWeight={700}
-                    fontFamily="ui-monospace, monospace"
-                    pointerEvents="none"
-                  >
-                    OUT ({graph.outputs.length})
-                  </text>
-                  {editableHeader && (
-                    <g
-                      className="cursor-pointer"
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setPendingWireSync(null);
-                        setSlicePrompt(null);
-                        setEditingWireEdgeId(null);
-                        setAddPinKind('out');
-                        setNewPinName('');
-                        setNewPinWidth('1');
-                      }}
-                    >
-                      <rect
-                        x={outRailX + OUT_RAIL_W - 26}
-                        y={31}
-                        width={18}
-                        height={18}
-                        rx={4}
-                        fill="#1e293b"
-                      />
-                      <text
-                        x={outRailX + OUT_RAIL_W - 20}
-                        y={44}
-                        fill="#34d399"
-                        fontSize={13}
-                        pointerEvents="none"
-                      >
-                        +
-                      </text>
-                    </g>
-                  )}
-
-                  {graph.outputs.map((pin, idx) => {
-                    const cy = getRailPinY(idx);
-                    const port = portByKey.get(`chipOut:${pin.name}`);
-                    const isStart = Boolean(port && pendingWire?.origin.key === port.key);
-                    const isHovered = Boolean(port && pendingWire?.hoveredTarget?.key === port.key);
-                    return (
-                      <g key={pin.name}>
-                        <rect
-                          x={outRailX + 10}
-                          y={cy - 11}
-                          width={OUT_RAIL_W - 18}
-                          height={22}
-                          rx={5}
-                          fill="#020617"
-                          stroke={isStart || isHovered ? '#34d399' : '#334155'}
-                          strokeWidth={isStart || isHovered ? 1.5 : 1}
-                        />
-                        <text
-                          x={outRailX + 18}
-                          y={cy + 4}
-                          fill="#e2e8f0"
-                          fontSize={11}
-                          fontFamily="ui-monospace, monospace"
-                          pointerEvents="none"
-                        >
-                          {pin.name}
-                          {pin.width > 1 ? `[${pin.width}]` : ''}
-                        </text>
-                        {editableHeader && (
-                          <text
-                            x={outRailX + OUT_RAIL_W - 22}
-                            y={cy + 4}
-                            fill="#64748b"
-                            fontSize={12}
-                            className="cursor-pointer hover:fill-rose-400"
-                            onPointerDown={(e) => e.stopPropagation()}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleRemoveHeaderPin('out', pin.name);
-                            }}
-                          >
-                            ×
-                          </text>
-                        )}
-                        {port &&
-                          renderPortTarget(
-                            port,
-                            outRailX,
-                            cy,
-                            pin.width > 1 ? '#f59e0b' : '#34d399',
-                            6
-                          )}
-                      </g>
-                    );
-                  })}
-                </g>
-
-                {/* Wires (Bezier Edges) */}
+                {/* Wires (Bezier Edges — rendered underneath nodes & draggable terminals) */}
                 {graph.edges.map((edge) => {
                   if (edge.source.kind === 'const') return null;
-                  const p1 = getPinPortPos(edge.source, graph, outRailX, customSpecs);
-                  const p2 = getPinPortPos(edge.target, graph, outRailX, customSpecs);
+                  const p1 = getPinPortPos(edge.source, graph, defaultOutX, customSpecs);
+                  const p2 = getPinPortPos(edge.target, graph, defaultOutX, customSpecs);
                   if (!p1 || !p2) return null;
 
                   const { d, midX, midY } = buildWirePath(p1.x, p1.y, p2.x, p2.y);
@@ -1784,7 +1881,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
                   return (
                     <g key={edge.id} className="cursor-pointer">
-                      {/* Wide invisible hit target */}
                       <path
                         d={d}
                         fill="none"
@@ -1796,7 +1892,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                           if (pendingWireRef.current) setPendingWireSync(null);
                           setSlicePrompt(null);
                           setEditingWireEdgeId(null);
-                          setAddPinKind(null);
+                          setPinModal(null);
                           setSelectedEdgeId(edge.id);
                           setSelectedNodeId(null);
                         }}
@@ -1817,7 +1913,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                             if (e.button !== 0) return;
                             if (pendingWireRef.current) setPendingWireSync(null);
                             setSlicePrompt(null);
-                            setAddPinKind(null);
+                            setPinModal(null);
                             setSelectedEdgeId(edge.id);
                             setSelectedNodeId(null);
                           }}
@@ -1855,17 +1951,304 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                   );
                 })}
 
+                {/* Individually Draggable Chip IN Terminals */}
+                {graph.inputs.map((pin, idx) => {
+                  const pos = resolveInPinPos(graph, pin.name, idx);
+                  const dims = getTerminalDimensions(pin);
+                  const port = portByKey.get(`chipIn:${pin.name}`);
+                  const isOrigin = Boolean(port && pendingWire?.origin.key === port.key);
+                  const isHovered = Boolean(port && pendingWire?.hoveredTarget?.key === port.key);
+                  const isDraggingThis = draggingKey === `in:${pin.name}`;
+                  const strokeColor =
+                    isOrigin || isHovered || isDraggingThis
+                      ? '#34d399'
+                      : pin.width > 1
+                        ? '#d97706'
+                        : '#0284c7';
+
+                  return (
+                    <g
+                      key={`in-term-${pin.name}`}
+                      transform={`translate(${pos.x}, ${pos.y})`}
+                      className={isDraggingThis ? 'cursor-grabbing' : 'cursor-grab'}
+                      onPointerDown={(e) => handleTerminalPointerDown(e, 'in', pin.name, pos)}
+                      onDoubleClick={(e) => {
+                        if (!editableHeader) return;
+                        e.stopPropagation();
+                        openEditPinModal('in', pin);
+                      }}
+                    >
+                      <rect
+                        width={dims.width}
+                        height={dims.height}
+                        rx={7}
+                        fill="#0f172a"
+                        stroke={strokeColor}
+                        strokeWidth={isOrigin || isHovered || isDraggingThis ? 2 : 1.4}
+                      />
+                      {/* Subtle drag-grip dots on left */}
+                      <g fill="#475569" pointerEvents="none">
+                        <circle cx={6} cy={9.5} r={1} />
+                        <circle cx={6} cy={14} r={1} />
+                        <circle cx={6} cy={18.5} r={1} />
+                        <circle cx={9.5} cy={9.5} r={1} />
+                        <circle cx={9.5} cy={14} r={1} />
+                        <circle cx={9.5} cy={18.5} r={1} />
+                      </g>
+                      {/* IN Badge */}
+                      <rect
+                        x={14}
+                        y={6}
+                        width={21}
+                        height={16}
+                        rx={4}
+                        fill="#0c4a6e"
+                        pointerEvents="none"
+                      />
+                      <text
+                        x={24.5}
+                        y={17}
+                        textAnchor="middle"
+                        fill="#38bdf8"
+                        fontSize={9}
+                        fontWeight={700}
+                        fontFamily="ui-monospace, monospace"
+                        pointerEvents="none"
+                      >
+                        IN
+                      </text>
+                      {/* Pin Label */}
+                      <text
+                        x={41}
+                        y={18}
+                        fill="#f1f5f9"
+                        fontSize={11}
+                        fontWeight={600}
+                        fontFamily="ui-monospace, monospace"
+                        pointerEvents="none"
+                      >
+                        {pin.name}
+                        {pin.width > 1 ? `[${pin.width}]` : ''}
+                      </text>
+                      {/* Output port dot & generous hit target on right edge */}
+                      {port &&
+                        renderPortTarget(
+                          port,
+                          dims.width,
+                          dims.height / 2,
+                          pin.width > 1 ? '#f59e0b' : '#38bdf8',
+                          6
+                        )}
+                      {/* Editable header controls (rendered after port so clicks stay strictly isolated) */}
+                      {editableHeader && (
+                        <g onPointerDown={(e) => e.stopPropagation()}>
+                          <rect
+                            x={dims.width - 42}
+                            y={6}
+                            width={15}
+                            height={16}
+                            rx={3}
+                            fill="#1e293b"
+                            className="cursor-pointer hover:fill-slate-700"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openEditPinModal('in', pin);
+                            }}
+                          />
+                          <text
+                            x={dims.width - 34.5}
+                            y={17}
+                            textAnchor="middle"
+                            fill="#94a3b8"
+                            fontSize={9.5}
+                            pointerEvents="none"
+                          >
+                            ✎
+                          </text>
+                          <rect
+                            x={dims.width - 25}
+                            y={6}
+                            width={14}
+                            height={16}
+                            rx={3}
+                            fill="#1e293b"
+                            className="cursor-pointer hover:fill-rose-900/70"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRemoveHeaderPin('in', pin.name);
+                            }}
+                          />
+                          <text
+                            x={dims.width - 18}
+                            y={17.5}
+                            textAnchor="middle"
+                            fill="#94a3b8"
+                            fontSize={11}
+                            pointerEvents="none"
+                          >
+                            ×
+                          </text>
+                        </g>
+                      )}
+                    </g>
+                  );
+                })}
+
+                {/* Individually Draggable Chip OUT Terminals */}
+                {graph.outputs.map((pin, idx) => {
+                  const pos = resolveOutPinPos(graph, pin.name, idx, defaultOutX);
+                  const dims = getTerminalDimensions(pin);
+                  const port = portByKey.get(`chipOut:${pin.name}`);
+                  const isOrigin = Boolean(port && pendingWire?.origin.key === port.key);
+                  const isHovered = Boolean(port && pendingWire?.hoveredTarget?.key === port.key);
+                  const isDraggingThis = draggingKey === `out:${pin.name}`;
+                  const strokeColor =
+                    isOrigin || isHovered || isDraggingThis
+                      ? '#34d399'
+                      : pin.width > 1
+                        ? '#d97706'
+                        : '#059669';
+
+                  return (
+                    <g
+                      key={`out-term-${pin.name}`}
+                      transform={`translate(${pos.x}, ${pos.y})`}
+                      className={isDraggingThis ? 'cursor-grabbing' : 'cursor-grab'}
+                      onPointerDown={(e) => handleTerminalPointerDown(e, 'out', pin.name, pos)}
+                      onDoubleClick={(e) => {
+                        if (!editableHeader) return;
+                        e.stopPropagation();
+                        openEditPinModal('out', pin);
+                      }}
+                    >
+                      <rect
+                        width={dims.width}
+                        height={dims.height}
+                        rx={7}
+                        fill="#0f172a"
+                        stroke={strokeColor}
+                        strokeWidth={isOrigin || isHovered || isDraggingThis ? 2 : 1.4}
+                      />
+                      {/* Pin Label */}
+                      <text
+                        x={14}
+                        y={18}
+                        fill="#f1f5f9"
+                        fontSize={11}
+                        fontWeight={600}
+                        fontFamily="ui-monospace, monospace"
+                        pointerEvents="none"
+                      >
+                        {pin.name}
+                        {pin.width > 1 ? `[${pin.width}]` : ''}
+                      </text>
+                      {/* OUT Badge */}
+                      <rect
+                        x={dims.width - 40}
+                        y={6}
+                        width={25}
+                        height={16}
+                        rx={4}
+                        fill="#064e3b"
+                        pointerEvents="none"
+                      />
+                      <text
+                        x={dims.width - 27.5}
+                        y={17}
+                        textAnchor="middle"
+                        fill="#34d399"
+                        fontSize={9}
+                        fontWeight={700}
+                        fontFamily="ui-monospace, monospace"
+                        pointerEvents="none"
+                      >
+                        OUT
+                      </text>
+                      {/* Subtle drag-grip dots on right */}
+                      <g fill="#475569" pointerEvents="none">
+                        <circle cx={dims.width - 10.5} cy={9.5} r={1} />
+                        <circle cx={dims.width - 10.5} cy={14} r={1} />
+                        <circle cx={dims.width - 10.5} cy={18.5} r={1} />
+                        <circle cx={dims.width - 7} cy={9.5} r={1} />
+                        <circle cx={dims.width - 7} cy={14} r={1} />
+                        <circle cx={dims.width - 7} cy={18.5} r={1} />
+                      </g>
+                      {/* Input port dot & generous hit target on left edge */}
+                      {port &&
+                        renderPortTarget(
+                          port,
+                          0,
+                          dims.height / 2,
+                          pin.width > 1 ? '#f59e0b' : '#34d399',
+                          6
+                        )}
+                      {/* Editable header controls */}
+                      {editableHeader && (
+                        <g onPointerDown={(e) => e.stopPropagation()}>
+                          <rect
+                            x={dims.width - 74}
+                            y={6}
+                            width={15}
+                            height={16}
+                            rx={3}
+                            fill="#1e293b"
+                            className="cursor-pointer hover:fill-slate-700"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openEditPinModal('out', pin);
+                            }}
+                          />
+                          <text
+                            x={dims.width - 66.5}
+                            y={17}
+                            textAnchor="middle"
+                            fill="#94a3b8"
+                            fontSize={9.5}
+                            pointerEvents="none"
+                          >
+                            ✎
+                          </text>
+                          <rect
+                            x={dims.width - 57}
+                            y={6}
+                            width={14}
+                            height={16}
+                            rx={3}
+                            fill="#1e293b"
+                            className="cursor-pointer hover:fill-rose-900/70"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRemoveHeaderPin('out', pin.name);
+                            }}
+                          />
+                          <text
+                            x={dims.width - 50}
+                            y={17.5}
+                            textAnchor="middle"
+                            fill="#94a3b8"
+                            fontSize={11}
+                            pointerEvents="none"
+                          >
+                            ×
+                          </text>
+                        </g>
+                      )}
+                    </g>
+                  );
+                })}
+
                 {/* Gate Nodes */}
                 {graph.nodes.map((node: SchematicNode) => {
                   const spec = resolveSchematicChipSpec(node.partName, customSpecs);
                   const dims = getNodeDimensions(spec);
                   const isSelected = selectedNodeId === node.id;
+                  const isDraggingThis = draggingKey === `node:${node.id}`;
 
                   return (
                     <g
                       key={node.id}
                       transform={`translate(${node.x}, ${node.y})`}
-                      className="cursor-move"
+                      className={isDraggingThis ? 'cursor-grabbing' : 'cursor-grab'}
                       onPointerDown={(e) => {
                         e.stopPropagation();
                         if (e.button === 2) {
@@ -1880,7 +2263,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
                         setSlicePrompt(null);
                         setEditingWireEdgeId(null);
-                        setAddPinKind(null);
+                        setPinModal(null);
                         if (pendingWireRef.current) {
                           const pw = pendingWireRef.current;
                           const pt = clientToCanvas(e.clientX, e.clientY);
@@ -1909,7 +2292,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                           offsetX: pt.x - node.x,
                           offsetY: pt.y - node.y,
                         };
-                        setDraggingNodeId(node.id);
+                        setDraggingKey(`node:${node.id}`);
                       }}
                     >
                       <rect
@@ -1991,7 +2374,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                             >
                               {labelText}
                             </text>
-                            {/* Quick 0 / 1 tie-off toggle pills */}
                             <g
                               transform={`translate(${tieOffX}, ${py - 7})`}
                               onPointerDown={(e) => e.stopPropagation()}
@@ -2090,7 +2472,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                   );
                 })}
 
-                {/* Active Pending Wire Preview (rendered on top of nodes so it is always visible) */}
+                {/* Active Pending Wire Preview (always on top) */}
                 {pendingWire && previewWirePath && (
                   <g pointerEvents="none">
                     <path
@@ -2114,10 +2496,10 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
             {/* Helpful Canvas Hint Bar */}
             <div className="pointer-events-none absolute right-2 bottom-2 rounded bg-slate-900/85 px-2.5 py-1 text-[10px] text-slate-400">
-              Drag or click ports to wire · Scroll to zoom · Double-click wire label to rename · Esc cancels · Del removes
+              Drag IN/OUT terminals &amp; gates freely · Drag or click ports to wire · Scroll to zoom · Esc cancels · Del removes
             </div>
 
-            {/* Inline Toast (Guardrails / Validation) */}
+            {/* Inline Toast */}
             {toast && (
               <div className="absolute top-3 left-1/2 z-20 -translate-x-1/2 rounded-lg border border-amber-500/50 bg-slate-900/95 px-3.5 py-2 text-xs text-amber-200 shadow-xl">
                 {toast}
@@ -2159,7 +2541,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
               </div>
             )}
 
-            {/* Inline Bus Slice Picker Popover (clamped safely inside canvas bounds) */}
+            {/* Inline Bus Slice Picker Popover */}
             {slicePrompt && (
               <div
                 onPointerDown={(e) => e.stopPropagation()}
@@ -2245,19 +2627,20 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
               </div>
             )}
 
-            {/* Inline Add IN/OUT Pin Popover (Vanilla Workbench Only) */}
-            {addPinKind && editableHeader && (
+            {/* Inline Add / Edit IN or OUT Pin Popover (Vanilla Workbench Only) */}
+            {pinModal && editableHeader && (
               <div
                 onPointerDown={(e) => e.stopPropagation()}
-                className="absolute top-12 left-1/2 z-30 w-72 max-w-[calc(100%-24px)] -translate-x-1/2 space-y-2.5 rounded-xl border border-slate-700 bg-slate-900 p-3.5 text-xs shadow-2xl"
+                className="absolute top-12 left-1/2 z-30 w-76 max-w-[calc(100%-24px)] -translate-x-1/2 space-y-2.5 rounded-xl border border-slate-700 bg-slate-900 p-3.5 text-xs shadow-2xl"
               >
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-slate-100">
-                    Add {addPinKind === 'in' ? 'IN' : 'OUT'} Pin
+                    {pinModal.mode === 'add' ? 'Add' : 'Edit'}{' '}
+                    {pinModal.kind === 'in' ? 'IN' : 'OUT'} Terminal
                   </span>
                   <button
                     type="button"
-                    onClick={() => setAddPinKind(null)}
+                    onClick={() => setPinModal(null)}
                     className="text-slate-400 hover:text-slate-200"
                   >
                     <X className="h-3.5 w-3.5" />
@@ -2268,11 +2651,11 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                     type="text"
                     autoFocus
                     placeholder="Pin name"
-                    value={newPinName}
-                    onChange={(e) => setNewPinName(e.target.value)}
+                    value={pinNameDraft}
+                    onChange={(e) => setPinNameDraft(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') handleAddHeaderPin();
-                      if (e.key === 'Escape') setAddPinKind(null);
+                      if (e.key === 'Enter') handleCommitPinModal();
+                      if (e.key === 'Escape') setPinModal(null);
                     }}
                     className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono-code text-slate-100"
                   />
@@ -2280,31 +2663,50 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                     type="number"
                     min={1}
                     max={16}
-                    value={newPinWidth}
-                    onChange={(e) => setNewPinWidth(e.target.value)}
+                    value={pinWidthDraft}
+                    onChange={(e) => setPinWidthDraft(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') handleAddHeaderPin();
-                      if (e.key === 'Escape') setAddPinKind(null);
+                      if (e.key === 'Enter') handleCommitPinModal();
+                      if (e.key === 'Escape') setPinModal(null);
                     }}
                     className="w-16 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono-code text-slate-100"
                     title="Bus width (1..16)"
                   />
                 </div>
-                <div className="flex justify-end gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setAddPinKind(null)}
-                    className="rounded border border-slate-700 px-2.5 py-1 text-slate-300"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleAddHeaderPin}
-                    className="inline-flex items-center gap-1 rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500"
-                  >
-                    <Plus className="h-3 w-3" /> Add
-                  </button>
+                <div className="flex items-center justify-between gap-1.5">
+                  {pinModal.mode === 'edit' && pinModal.originalName ? (
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveHeaderPin(pinModal.kind, pinModal.originalName!)}
+                      className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-rose-200 hover:bg-rose-500/25"
+                    >
+                      <Trash2 className="h-3 w-3" /> Delete
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setPinModal(null)}
+                      className="rounded border border-slate-700 px-2.5 py-1 text-slate-300"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCommitPinModal}
+                      className="inline-flex items-center gap-1 rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500"
+                    >
+                      {pinModal.mode === 'add' ? (
+                        <>
+                          <Plus className="h-3 w-3" /> Add
+                        </>
+                      ) : (
+                        'Save'
+                      )}
+                    </button>
+                  </div>
                 </div>
               </div>
             )}

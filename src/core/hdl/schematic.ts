@@ -15,6 +15,16 @@ export type SchematicEndpoint =
   | { kind: 'partPin'; nodeId: string; pin: string; slice?: BusSlice }
   | { kind: 'const'; value: 'true' | 'false' };
 
+export interface SchematicPosition {
+  x: number;
+  y: number;
+}
+
+export interface SchematicPinPositions {
+  in: Record<string, SchematicPosition>;
+  out: Record<string, SchematicPosition>;
+}
+
 export interface SchematicNode {
   id: string;
   partName: string;
@@ -35,6 +45,8 @@ export interface SchematicGraph {
   outputs: PinDef[];
   nodes: SchematicNode[];
   edges: SchematicEdge[];
+  inPositions?: Record<string, SchematicPosition>;
+  outPositions?: Record<string, SchematicPosition>;
 }
 
 export interface SchematicError {
@@ -48,7 +60,8 @@ export type HdlToSchematicResult =
 
 export interface HdlToSchematicOptions {
   customChips?: Record<string, string>;
-  prevPositions?: Record<string, { x: number; y: number }>;
+  prevPositions?: Record<string, SchematicPosition>;
+  prevPinPositions?: SchematicPinPositions;
 }
 
 const RESERVED_IDENTIFIERS = new Set([
@@ -115,6 +128,25 @@ export const NODE_HEADER_H = 30;
 export const NODE_PIN_ROW_H = 24;
 export const NODE_PIN_OFFSET_Y = 12;
 
+export const TERMINAL_HEIGHT = 28;
+export const TERMINAL_ROW_GAP = 14;
+export const TERMINAL_IN_X = 24;
+export const TERMINAL_TOP_Y = 56;
+
+/** Deterministic terminal pill sizing for draggable Chip IN / OUT pins. */
+export function getTerminalDimensions(pin: PinDef): { width: number; height: number } {
+  const labelLen = pin.name.length + (pin.width > 1 ? 4 : 0);
+  const width = Math.max(134, Math.min(236, Math.ceil(labelLen * 6.8 + 88)));
+  return { width, height: TERMINAL_HEIGHT };
+}
+
+export function extractGraphPinPositions(graph: SchematicGraph): SchematicPinPositions {
+  return {
+    in: { ...(graph.inPositions ?? {}) },
+    out: { ...(graph.outPositions ?? {}) },
+  };
+}
+
 /** Dynamic card sizing so wide chips (Mux8Way16, ALU, DMux8Way, CPU) never overlap pins or labels. */
 export function getNodeDimensions(spec: SchematicChipSpec | null): { width: number; height: number } {
   const inCount = spec?.inputs.length ?? 2;
@@ -172,7 +204,32 @@ export function autoLayoutSchematic(
 ): SchematicGraph {
   const customSpecs = buildCustomChipSpecMap(customChips);
   const nodes = graph.nodes;
-  if (nodes.length === 0) return { ...graph, nodes: [] };
+
+  const maxInWidth = graph.inputs.reduce(
+    (maxW, pin) => Math.max(maxW, getTerminalDimensions(pin).width),
+    122
+  );
+  const inPositions: Record<string, SchematicPosition> = {};
+  graph.inputs.forEach((pin, idx) => {
+    inPositions[pin.name] = {
+      x: TERMINAL_IN_X,
+      y: TERMINAL_TOP_Y + idx * (TERMINAL_HEIGHT + TERMINAL_ROW_GAP),
+    };
+  });
+
+  const startX = Math.max(220, TERMINAL_IN_X + maxInWidth + 74);
+
+  if (nodes.length === 0) {
+    const outColX = startX + 260;
+    const outPositions: Record<string, SchematicPosition> = {};
+    graph.outputs.forEach((pin, idx) => {
+      outPositions[pin.name] = {
+        x: outColX,
+        y: TERMINAL_TOP_Y + idx * (TERMINAL_HEIGHT + TERMINAL_ROW_GAP),
+      };
+    });
+    return { ...graph, nodes: [], inPositions, outPositions };
+  }
 
   const nodeIdxMap = new Map<string, number>();
   nodes.forEach((n, idx) => nodeIdxMap.set(n.id, idx));
@@ -237,13 +294,13 @@ export function autoLayoutSchematic(
     columns[layer[i]].push(i);
   }
 
-  const startX = 220;
   const colGap = 90;
   const rowGap = 32;
-  const topY = 56;
+  const topY = TERMINAL_TOP_Y;
 
   const positioned = nodes.map((n) => ({ ...n }));
   let cursorX = startX;
+  let maxGateRight = startX + 160;
 
   for (let c = 0; c < columns.length; c++) {
     const colIndices = columns[c];
@@ -257,15 +314,29 @@ export function autoLayoutSchematic(
       if (dims.width > colMaxWidth) colMaxWidth = dims.width;
       positioned[idx].x = cursorX;
       positioned[idx].y = cursorY;
+      if (cursorX + dims.width > maxGateRight) {
+        maxGateRight = cursorX + dims.width;
+      }
       cursorY += dims.height + rowGap;
     }
 
     cursorX += colMaxWidth + colGap;
   }
 
+  const outColX = maxGateRight + 96;
+  const outPositions: Record<string, SchematicPosition> = {};
+  graph.outputs.forEach((pin, idx) => {
+    outPositions[pin.name] = {
+      x: outColX,
+      y: TERMINAL_TOP_Y + idx * (TERMINAL_HEIGHT + TERMINAL_ROW_GAP),
+    };
+  });
+
   return {
     ...graph,
     nodes: positioned,
+    inPositions,
+    outPositions,
   };
 }
 
@@ -454,6 +525,25 @@ export function hdlToSchematic(
         node.y = prev.y;
       }
     }
+  }
+
+  if (options.prevPinPositions) {
+    const inPos = { ...(laidOut.inPositions ?? {}) };
+    for (const pin of laidOut.inputs) {
+      const prev = options.prevPinPositions.in[pin.name];
+      if (prev) {
+        inPos[pin.name] = { x: prev.x, y: prev.y };
+      }
+    }
+    const outPos = { ...(laidOut.outPositions ?? {}) };
+    for (const pin of laidOut.outputs) {
+      const prev = options.prevPinPositions.out[pin.name];
+      if (prev) {
+        outPos[pin.name] = { x: prev.x, y: prev.y };
+      }
+    }
+    laidOut.inPositions = inPos;
+    laidOut.outPositions = outPos;
   }
 
   return { ok: true, graph: laidOut };

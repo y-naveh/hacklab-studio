@@ -22,7 +22,11 @@ import {
 } from '../../core/devPack/schema';
 import { StoredLevelProgress } from '../../core/devPack/storage';
 import { runHdlTestsAsync } from '../../core/hdl/runner';
-import { hdlToSchematic, SchematicGraph } from '../../core/hdl/schematic';
+import {
+  hdlToSchematic,
+  SchematicGraph,
+  SchematicPinPositions,
+} from '../../core/hdl/schematic';
 import { compileHDL } from '../../core/hdl/simulator';
 import {
   formatChipSignature,
@@ -77,6 +81,7 @@ export function StoryHdlWorkspace({
   const editorRef = useRef<CodeEditorHandle | null>(null);
   const schematicRef = useRef<HdlSchematicHandle | null>(null);
   const nodePositionsRef = useRef<Record<string, { x: number; y: number }>>({});
+  const pinPositionsRef = useRef<SchematicPinPositions>({ in: {}, out: {} });
   const abortRef = useRef<AbortController | null>(null);
   const saveTimerRef = useRef<number | null>(null);
 
@@ -88,6 +93,7 @@ export function StoryHdlWorkspace({
     setRightTab('brief');
     setSchematicErrorBanner(null);
     nodePositionsRef.current = {};
+    pinPositionsRef.current = { in: {}, out: {} };
     if (editorView === 'schematic') {
       const parsed = hdlToSchematic(initial);
       if (parsed.ok) setSchematicGraph(parsed.graph);
@@ -140,7 +146,10 @@ export function StoryHdlWorkspace({
       setSchematicErrorBanner(null);
       return;
     }
-    const parsed = hdlToSchematic(code, { prevPositions: nodePositionsRef.current });
+    const parsed = hdlToSchematic(code, {
+      prevPositions: nodePositionsRef.current,
+      prevPinPositions: pinPositionsRef.current,
+    });
     if (!parsed.ok) {
       const first = parsed.errors[0];
       setSchematicErrorBanner(
@@ -284,6 +293,7 @@ export function StoryHdlWorkspace({
             onClick={() => {
               handleCodeChange(level.starterCode);
               nodePositionsRef.current = {};
+              pinPositionsRef.current = { in: {}, out: {} };
               if (editorView === 'schematic') {
                 const parsed = hdlToSchematic(level.starterCode);
                 if (parsed.ok) setSchematicGraph(parsed.graph);
@@ -406,12 +416,14 @@ export function StoryHdlWorkspace({
                   setSchematicGraph(nextGraph);
                   handleCodeChange(nextHdl);
                 }}
-                onVisualMove={(nextGraph, positions) => {
+                onVisualMove={(nextGraph, positions, pinPositions) => {
                   nodePositionsRef.current = positions;
+                  pinPositionsRef.current = pinPositions;
                   setSchematicGraph(nextGraph);
                 }}
-                onPositionsChange={(positions) => {
+                onPositionsChange={(positions, pinPositions) => {
                   nodePositionsRef.current = positions;
+                  pinPositionsRef.current = pinPositions;
                 }}
                 onRunShortcut={handleRun}
                 editableHeader={false}

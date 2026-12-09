@@ -27,7 +27,11 @@ import {
   VANILLA_HDL_SAMPLE_HDLTEST,
   VANILLA_HDL_SAMPLE_TST,
 } from '../../core/hdl/samples';
-import { hdlToSchematic, SchematicGraph } from '../../core/hdl/schematic';
+import {
+  hdlToSchematic,
+  SchematicGraph,
+  SchematicPinPositions,
+} from '../../core/hdl/schematic';
 import { compileHDL } from '../../core/hdl/simulator';
 import {
   createHdlStepId,
@@ -100,6 +104,7 @@ export function HdlWorkbench({
   const [schematicGraph, setSchematicGraph] = useState<SchematicGraph | null>(null);
   const [schematicErrorBanner, setSchematicErrorBanner] = useState<string | null>(null);
   const nodePositionsRef = useRef<Record<string, { x: number; y: number }>>({});
+  const pinPositionsRef = useRef<SchematicPinPositions>({ in: {}, out: {} });
 
   const [testFormat, setTestFormat] = useState<'custom' | 'tst'>('custom');
   const [rightTab, setRightTab] = useState<'tests' | 'results' | 'sandbox'>('tests');
@@ -144,6 +149,7 @@ export function HdlWorkbench({
       setSuiteResult(null);
       setTstResult(null);
       nodePositionsRef.current = {};
+      pinPositionsRef.current = { in: {}, out: {} };
       if (editorView === 'schematic') {
         const res = hdlToSchematic(VANILLA_HDL_SAMPLE_CODE);
         if (res.ok) setSchematicGraph(res.graph);
@@ -158,6 +164,7 @@ export function HdlWorkbench({
       if (drop.kind === 'hdl') {
         setCode(drop.content);
         nodePositionsRef.current = {};
+        pinPositionsRef.current = { in: {}, out: {} };
         if (editorView === 'schematic') {
           const res = hdlToSchematic(drop.content, { customChips });
           if (res.ok) setSchematicGraph(res.graph);
@@ -224,6 +231,7 @@ export function HdlWorkbench({
     const res = hdlToSchematic(code, {
       customChips,
       prevPositions: nodePositionsRef.current,
+      prevPinPositions: pinPositionsRef.current,
     });
     if (!res.ok) {
       const first = res.errors[0];
@@ -300,6 +308,7 @@ export function HdlWorkbench({
     setImportError(null);
     setSchematicErrorBanner(null);
     nodePositionsRef.current = {};
+    pinPositionsRef.current = { in: {}, out: {} };
     if (editorView === 'schematic') {
       const res = hdlToSchematic(VANILLA_HDL_SAMPLE_CODE);
       if (res.ok) setSchematicGraph(res.graph);
@@ -499,12 +508,14 @@ export function HdlWorkbench({
                 setSchematicGraph(nextGraph);
                 setCode(nextHdl);
               }}
-              onVisualMove={(nextGraph, positions) => {
+              onVisualMove={(nextGraph, positions, pinPositions) => {
                 nodePositionsRef.current = positions;
+                pinPositionsRef.current = pinPositions;
                 setSchematicGraph(nextGraph);
               }}
-              onPositionsChange={(positions) => {
+              onPositionsChange={(positions, pinPositions) => {
                 nodePositionsRef.current = positions;
+                pinPositionsRef.current = pinPositions;
               }}
               onRunShortcut={handleRun}
               editableHeader={true}

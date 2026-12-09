@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { VANILLA_HDL_SAMPLE_CODE } from '../src/core/hdl/samples';
 import {
   autoLayoutSchematic,
+  extractGraphPinPositions,
   hdlToSchematic,
   SchematicGraph,
   schematicToHdl,
@@ -227,5 +228,59 @@ describe('Bidirectional HDL <-> Schematic Compiler', () => {
         expect(regenSim.getOutputs()).toEqual(origSim.getOutputs());
       }
     }
+  });
+
+  it('preserves custom IN/OUT pin positions across hdlToSchematic round-trips, keeps HDL unchanged, and resets via autoLayoutSchematic', () => {
+    const initial = hdlToSchematic(VANILLA_HDL_SAMPLE_CODE);
+    expect(initial.ok).toBe(true);
+    if (!initial.ok) return;
+
+    const g = initial.graph;
+    expect(g.inPositions?.a).toBeDefined();
+    expect(g.inPositions?.b).toBeDefined();
+    expect(g.outPositions?.out).toBeDefined();
+    // Default layout places IN pins left of gates and OUT pins right of gates
+    const gate = g.nodes[0];
+    expect(g.inPositions!.a.x).toBeLessThan(gate.x);
+    expect(g.outPositions!.out.x).toBeGreaterThan(gate.x);
+
+    const hdlBeforeMove = schematicToHdl(g);
+
+    // Move IN & OUT terminals to custom canvas positions
+    const movedGraph: SchematicGraph = {
+      ...g,
+      nodes: g.nodes.map((n) => ({ ...n, x: 350, y: 210 })),
+      inPositions: {
+        a: { x: 140, y: 310 },
+        b: { x: 420, y: 40 },
+      },
+      outPositions: {
+        out: { x: 640, y: 290 },
+      },
+    };
+
+    // Moving IN/OUT pins visually must never alter or reorder generated HDL
+    const hdlAfterMove = schematicToHdl(movedGraph);
+    expect(hdlAfterMove).toBe(hdlBeforeMove);
+
+    // Re-parsing HDL with prevPositions + prevPinPositions preserves custom coordinates
+    const prevPositions = Object.fromEntries(movedGraph.nodes.map((n) => [n.id, { x: n.x, y: n.y }]));
+    const prevPinPositions = extractGraphPinPositions(movedGraph);
+    const roundTripped = hdlToSchematic(hdlAfterMove, { prevPositions, prevPinPositions });
+    expect(roundTripped.ok).toBe(true);
+    if (!roundTripped.ok) return;
+
+    expect(roundTripped.graph.inPositions?.a).toEqual({ x: 140, y: 310 });
+    expect(roundTripped.graph.inPositions?.b).toEqual({ x: 420, y: 40 });
+    expect(roundTripped.graph.outPositions?.out).toEqual({ x: 640, y: 290 });
+    expect(roundTripped.graph.nodes[0]).toMatchObject({ x: 350, y: 210 });
+
+    // Auto-layout resets IN pins back to aligned left column and OUT pins to right column
+    const resetGraph = autoLayoutSchematic(roundTripped.graph);
+    expect(resetGraph.inPositions!.a.x).toBe(resetGraph.inPositions!.b.x);
+    expect(resetGraph.inPositions!.a.y).toBeLessThan(resetGraph.inPositions!.b.y);
+    expect(resetGraph.inPositions!.a.x).toBeLessThan(resetGraph.nodes[0].x);
+    expect(resetGraph.outPositions!.out.x).toBeGreaterThan(resetGraph.nodes[0].x);
+    expect(schematicToHdl(resetGraph)).toBe(hdlBeforeMove);
   });
 });
