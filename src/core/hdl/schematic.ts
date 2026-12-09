@@ -1,7 +1,7 @@
 import { parseHDL } from './hdlParser';
 import type { HdlLiveSignalSnapshot } from './simulator';
 import { isStandardChipName, maskBits, STANDARD_CHIPS } from './standardChips';
-import { BusSlice, PinDef } from './types';
+import { BusSlice, PinDef, StandardChipName } from './types';
 
 export interface SchematicChipSpec {
   name: string;
@@ -126,8 +126,8 @@ export function resolveSchematicChipSpec(
 }
 
 export const NODE_HEADER_H = 30;
-export const NODE_PIN_ROW_H = 24;
-export const NODE_PIN_OFFSET_Y = 12;
+export const NODE_PIN_ROW_H = 26;
+export const NODE_PIN_OFFSET_Y = 13;
 
 export const TERMINAL_HEIGHT = 28;
 export const TERMINAL_ROW_GAP = 14;
@@ -137,7 +137,7 @@ export const TERMINAL_TOP_Y = 56;
 /** Deterministic terminal pill sizing for draggable Chip IN / OUT pins. */
 export function getTerminalDimensions(pin: PinDef): { width: number; height: number } {
   const labelLen = pin.name.length + (pin.width > 1 ? 4 : 0);
-  const width = Math.max(134, Math.min(236, Math.ceil(labelLen * 6.8 + 88)));
+  const width = Math.max(144, Math.min(244, Math.ceil(labelLen * 6.8 + 96)));
   return { width, height: TERMINAL_HEIGHT };
 }
 
@@ -153,8 +153,8 @@ export function getNodeDimensions(spec: SchematicChipSpec | null): { width: numb
   const inCount = spec?.inputs.length ?? 2;
   const outCount = spec?.outputs.length ?? 1;
   const maxPins = Math.max(inCount, outCount, 1);
-  const bottomPad = 10;
-  const height = Math.max(66, NODE_HEADER_H + maxPins * NODE_PIN_ROW_H + bottomPad);
+  const bottomPad = 12;
+  const height = Math.max(70, NODE_HEADER_H + maxPins * NODE_PIN_ROW_H + bottomPad);
 
   const longestIn = Math.max(
     0,
@@ -164,10 +164,10 @@ export function getNodeDimensions(spec: SchematicChipSpec | null): { width: numb
     0,
     ...(spec?.outputs.map((p) => p.name.length + (p.width > 1 ? 4 : 0)) ?? [3])
   );
-  const titleWidth = (spec?.name.length ?? 4) * 7.5 + (spec?.clocked ? 56 : 24);
-  const inBlockWidth = inCount > 0 ? 12 + longestIn * 6.5 + 34 : 12;
-  const outBlockWidth = outCount > 0 ? longestOut * 6.5 + 14 : 12;
-  const width = Math.max(154, Math.min(300, Math.ceil(Math.max(titleWidth, inBlockWidth + 14 + outBlockWidth))));
+  const titleWidth = (spec?.name.length ?? 4) * 7.5 + (spec?.clocked ? 56 : 28);
+  const inBlockWidth = inCount > 0 ? 16 + longestIn * 6.5 + 36 : 16;
+  const outBlockWidth = outCount > 0 ? longestOut * 6.5 + 18 : 16;
+  const width = Math.max(166, Math.min(312, Math.ceil(Math.max(titleWidth, inBlockWidth + 16 + outBlockWidth))));
   return { width, height };
 }
 
@@ -938,4 +938,260 @@ export function evaluateSchematicEdgeSignals(
   }
 
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Schematic Layout Storage (localStorage)
+// ---------------------------------------------------------------------------
+
+export interface StoredSchematicLayout {
+  nodes: Record<string, SchematicPosition>;
+  pins: SchematicPinPositions;
+}
+
+function sanitizePositionRecord(raw: unknown): Record<string, SchematicPosition> {
+  const out: Record<string, SchematicPosition> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (
+      v &&
+      typeof v === 'object' &&
+      typeof (v as SchematicPosition).x === 'number' &&
+      typeof (v as SchematicPosition).y === 'number' &&
+      Number.isFinite((v as SchematicPosition).x) &&
+      Number.isFinite((v as SchematicPosition).y)
+    ) {
+      out[k] = { x: (v as SchematicPosition).x, y: (v as SchematicPosition).y };
+    }
+  }
+  return out;
+}
+
+export function loadStoredSchematicLayout(storageKey: string): StoredSchematicLayout | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const nodes = sanitizePositionRecord(parsed.nodes);
+    const rawPins = parsed.pins as Record<string, unknown> | undefined;
+    const pins: SchematicPinPositions = {
+      in: sanitizePositionRecord(rawPins?.in),
+      out: sanitizePositionRecord(rawPins?.out),
+    };
+    if (
+      Object.keys(nodes).length === 0 &&
+      Object.keys(pins.in).length === 0 &&
+      Object.keys(pins.out).length === 0
+    ) {
+      return null;
+    }
+    return { nodes, pins };
+  } catch {
+    return null;
+  }
+}
+
+export function saveStoredSchematicLayout(
+  storageKey: string,
+  layout: StoredSchematicLayout
+): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(storageKey, JSON.stringify(layout));
+  } catch {
+    // Ignore storage quota or private-mode errors cleanly
+  }
+}
+
+export function clearStoredSchematicLayout(storageKey: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(storageKey);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Schematic Signal Net Identity (Fan-Out Focus Highlighting)
+// ---------------------------------------------------------------------------
+
+/**
+ * Returns a canonical net key identifying all edges driven by the same source signal
+ * (e.g., all fan-out branches from a gate output or chip IN pin).
+ */
+export function getEdgeSignalNetKey(edge: SchematicEdge): string {
+  const src = edge.source;
+  if (src.kind === 'partPin') {
+    return `partOut:${src.nodeId}:${src.pin}${formatSlice(src.slice)}`;
+  }
+  if (src.kind === 'chipIn') {
+    return `chipIn:${src.pin}${formatSlice(src.slice)}`;
+  }
+  if (src.kind === 'const') {
+    return `const:${src.value}`;
+  }
+  return `edge:${edge.id}`;
+}
+
+// ---------------------------------------------------------------------------
+// Schematic Copy / Paste (Gate Cloning & Instance Quota Guardrails)
+// ---------------------------------------------------------------------------
+
+export interface SchematicClipboard {
+  nodes: SchematicNode[];
+  edges: SchematicEdge[];
+}
+
+export interface PasteSchematicOptions {
+  offsetX: number;
+  offsetY: number;
+  snapGrid?: number;
+  maxPartInstances?: Partial<Record<StandardChipName, number>>;
+}
+
+export type PasteSchematicResult =
+  | { ok: true; graph: SchematicGraph; pastedNodeIds: string[] }
+  | { ok: false; error: string; blockedPart: string; remaining: number; requested: number };
+
+/**
+ * Extracts selected gate nodes (ignoring IN/OUT terminals) plus all internal edges
+ * whose source AND target are both inside the copied gate set.
+ */
+export function extractSchematicClipboard(
+  graph: SchematicGraph,
+  selectedNodeIds: ReadonlySet<string>
+): SchematicClipboard | null {
+  if (selectedNodeIds.size === 0) return null;
+  const nodes = graph.nodes
+    .filter((n) => selectedNodeIds.has(n.id))
+    .map((n) => ({ ...n }));
+  if (nodes.length === 0) return null;
+
+  const copiedIdSet = new Set(nodes.map((n) => n.id));
+  const edges = graph.edges
+    .filter(
+      (e) =>
+        e.source.kind === 'partPin' &&
+        copiedIdSet.has(e.source.nodeId) &&
+        e.target.kind === 'partPin' &&
+        copiedIdSet.has(e.target.nodeId)
+    )
+    .map((e) => ({
+      ...e,
+      source: { ...e.source, slice: e.source.kind !== 'const' && e.source.slice ? { ...e.source.slice } : undefined },
+      target: { ...e.target, slice: e.target.kind !== 'const' && e.target.slice ? { ...e.target.slice } : undefined },
+    }));
+
+  return { nodes, edges };
+}
+
+/**
+ * Clones clipboard gates & internal edges into graph with offset coordinates,
+ * fresh collision-free IDs and auto wire names, and strict maxPartInstances enforcement.
+ */
+export function pasteSchematicClipboard(
+  graph: SchematicGraph,
+  clipboard: SchematicClipboard,
+  options: PasteSchematicOptions
+): PasteSchematicResult {
+  if (clipboard.nodes.length === 0) {
+    return { ok: true, graph, pastedNodeIds: [] };
+  }
+
+  // Enforce per-part instance quotas before mutating
+  if (options.maxPartInstances) {
+    const requestedByPart: Record<string, number> = {};
+    for (const n of clipboard.nodes) {
+      requestedByPart[n.partName] = (requestedByPart[n.partName] ?? 0) + 1;
+    }
+    const usedByPart: Record<string, number> = {};
+    for (const n of graph.nodes) {
+      usedByPart[n.partName] = (usedByPart[n.partName] ?? 0) + 1;
+    }
+    for (const [partName, requested] of Object.entries(requestedByPart)) {
+      const limit = options.maxPartInstances[partName as StandardChipName];
+      if (limit !== undefined) {
+        const used = usedByPart[partName] ?? 0;
+        const remaining = Math.max(0, limit - used);
+        if (used + requested > limit) {
+          return {
+            ok: false,
+            blockedPart: partName,
+            remaining,
+            requested,
+            error: `Cannot paste: ${partName} limit is ${limit} (${remaining} remaining, clipboard needs ${requested}).`,
+          };
+        }
+      }
+    }
+  }
+
+  const existingIds = new Set(graph.nodes.map((n) => n.id));
+  const idMap = new Map<string, string>();
+  const snap = options.snapGrid && options.snapGrid > 0 ? options.snapGrid : 0;
+
+  const snapVal = (v: number) => (snap > 0 ? Math.round(v / snap) * snap : Math.round(v));
+
+  const pastedNodes: SchematicNode[] = [];
+  const pastedNodeIds: string[] = [];
+
+  for (const srcNode of clipboard.nodes) {
+    let suffix = 1;
+    while (existingIds.has(`${srcNode.partName}_${suffix}`)) suffix++;
+    const newId = `${srcNode.partName}_${suffix}`;
+    existingIds.add(newId);
+    idMap.set(srcNode.id, newId);
+    pastedNodeIds.push(newId);
+    pastedNodes.push({
+      id: newId,
+      partName: srcNode.partName,
+      x: snapVal(srcNode.x + options.offsetX),
+      y: snapVal(srcNode.y + options.offsetY),
+    });
+  }
+
+  const existingEdgeIds = new Set(graph.edges.map((e) => e.id));
+  let edgeSeq = 1;
+  const pastedEdges: SchematicEdge[] = [];
+
+  for (const srcEdge of clipboard.edges) {
+    if (srcEdge.source.kind !== 'partPin' || srcEdge.target.kind !== 'partPin') continue;
+    const newSrcNodeId = idMap.get(srcEdge.source.nodeId);
+    const newTgtNodeId = idMap.get(srcEdge.target.nodeId);
+    if (!newSrcNodeId || !newTgtNodeId) continue;
+
+    while (existingEdgeIds.has(`e_paste_${edgeSeq}`)) edgeSeq++;
+    const newEdgeId = `e_paste_${edgeSeq++}`;
+    existingEdgeIds.add(newEdgeId);
+
+    // Strip custom wireName so schematicToHdl assigns fresh collision-free internal wire names
+    pastedEdges.push({
+      id: newEdgeId,
+      source: {
+        kind: 'partPin',
+        nodeId: newSrcNodeId,
+        pin: srcEdge.source.pin,
+        ...(srcEdge.source.slice ? { slice: { ...srcEdge.source.slice } } : {}),
+      },
+      target: {
+        kind: 'partPin',
+        nodeId: newTgtNodeId,
+        pin: srcEdge.target.pin,
+        ...(srcEdge.target.slice ? { slice: { ...srcEdge.target.slice } } : {}),
+      },
+    });
+  }
+
+  return {
+    ok: true,
+    graph: {
+      ...graph,
+      nodes: [...graph.nodes, ...pastedNodes],
+      edges: [...graph.edges, ...pastedEdges],
+    },
+    pastedNodeIds,
+  };
 }

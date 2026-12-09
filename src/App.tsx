@@ -34,12 +34,29 @@ function loadSettings(): StudioSettings {
             ? parsed.numberFormat
             : 'dec',
         progressiveLock: Boolean(parsed.progressiveLock),
+        hdlAutocompleteEnabled:
+          typeof parsed.hdlAutocompleteEnabled === 'boolean'
+            ? parsed.hdlAutocompleteEnabled
+            : true,
+        asmAutocompleteEnabled:
+          typeof parsed.asmAutocompleteEnabled === 'boolean'
+            ? parsed.asmAutocompleteEnabled
+            : true,
+        showJumpToFail:
+          typeof parsed.showJumpToFail === 'boolean' ? parsed.showJumpToFail : true,
       };
     }
   } catch {
     // ignore malformed localStorage
   }
-  return { fontSize: 13, numberFormat: 'dec', progressiveLock: false };
+  return {
+    fontSize: 13,
+    numberFormat: 'dec',
+    progressiveLock: false,
+    hdlAutocompleteEnabled: true,
+    asmAutocompleteEnabled: true,
+    showJumpToFail: true,
+  };
 }
 
 function resolveAvailableDomain(
@@ -440,6 +457,8 @@ export function App() {
             <HdlWorkbench
               fontSize={settings.fontSize}
               numberFormat={settings.numberFormat}
+              autocompleteEnabled={settings.hdlAutocompleteEnabled}
+              showJumpToFail={settings.showJumpToFail}
               onChangeNumberFormat={(fmt) => setSettings((s) => ({ ...s, numberFormat: fmt }))}
               externalDrops={hdlDrops}
               onConsumeExternalDrops={() => setHdlDrops([])}
@@ -449,6 +468,7 @@ export function App() {
             <AsmWorkbench
               fontSize={settings.fontSize}
               numberFormat={settings.numberFormat}
+              autocompleteEnabled={settings.asmAutocompleteEnabled}
               onChangeNumberFormat={(fmt) => setSettings((s) => ({ ...s, numberFormat: fmt }))}
               externalDrops={asmDrops}
               onConsumeExternalDrops={() => setAsmDrops([])}
@@ -463,6 +483,8 @@ export function App() {
               progress={hdlProgress[activeHdlLevel.id]}
               fontSize={settings.fontSize}
               numberFormat={settings.numberFormat}
+              autocompleteEnabled={settings.hdlAutocompleteEnabled}
+              showJumpToFail={settings.showJumpToFail}
               onChangeNumberFormat={(fmt) => setSettings((s) => ({ ...s, numberFormat: fmt }))}
               onSaveProgress={(id, next) => handleSaveProgress('hdl', id, next)}
               onBack={() => setSelectedHdlLevelId(null)}
@@ -485,6 +507,7 @@ export function App() {
             progress={asmProgress[activeAsmLevel.id]}
             fontSize={settings.fontSize}
             numberFormat={settings.numberFormat}
+            autocompleteEnabled={settings.asmAutocompleteEnabled}
             onChangeNumberFormat={(fmt) => setSettings((s) => ({ ...s, numberFormat: fmt }))}
             onSaveProgress={(id, next) => handleSaveProgress('asm', id, next)}
             onBack={() => setSelectedAsmLevelId(null)}

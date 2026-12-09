@@ -1,23 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  executeLiveHdlTestStep,
+  FirstFailSearchResult,
+  PinExpectationCheck,
+  runLiveSimToFirstFail,
+} from '../../core/hdl/liveStep';
+import {
   ChipSimulator,
   compileHDL,
   CompileOptions,
   HdlLiveSignalSnapshot,
 } from '../../core/hdl/simulator';
-import { maskBits } from '../../core/hdl/standardChips';
 import { Diagnostic, HdlTestStep, RomPreset } from '../../core/hdl/types';
 
-export interface PinExpectationCheck {
-  expected: number | '*';
-  actual: number;
-  pass: boolean;
-}
+export type { FirstFailSearchResult, PinExpectationCheck };
 
 export interface UseHdlLiveSimParams {
   source: string;
   compileOptions?: CompileOptions;
   testSteps?: HdlTestStep[];
+  enableJumpToFail?: boolean;
 }
 
 export interface HdlLiveSimController {
@@ -53,9 +55,11 @@ export interface HdlLiveSimController {
   isPlaying: boolean;
   playSpeedMs: number;
   pauseOnFail: boolean;
+  enableJumpToFail: boolean;
   setPlaySpeedMs: (ms: number) => void;
   setPauseOnFail: (pause: boolean) => void;
   stepNextTest: () => boolean;
+  jumpToFirstFail: () => FirstFailSearchResult | null;
   resetTestStepper: () => void;
   playTestStepper: () => void;
   pauseTestStepper: () => void;
@@ -67,6 +71,7 @@ export function useHdlLiveSim({
   source,
   compileOptions,
   testSteps = EMPTY_STEPS,
+  enableJumpToFail = true,
 }: UseHdlLiveSimParams): HdlLiveSimController {
   const compileResult = useMemo(
     () => compileHDL(source, compileOptions ?? {}),
@@ -95,7 +100,12 @@ export function useHdlLiveSim({
   const [outputChecks, setOutputChecks] = useState<Record<string, PinExpectationCheck>>({});
   const [isPlaying, setIsPlaying] = useState(false);
   const [playSpeedMs, setPlaySpeedMs] = useState(600);
-  const [pauseOnFail, setPauseOnFail] = useState(true);
+  const [pauseOnFail, setPauseOnFail] = useState(enableJumpToFail);
+
+  // Keep pauseOnFail synced cleanly when the global Jump-to-Fail preference toggles
+  useEffect(() => {
+    setPauseOnFail(enableJumpToFail);
+  }, [enableJumpToFail]);
 
   const testStepsRef = useRef(testSteps);
   testStepsRef.current = testSteps;
@@ -279,90 +289,9 @@ export function useHdlLiveSim({
 
     const prev = snapshotRef.current;
     const step = steps[nextIdx];
-
-    if (step.resetBefore) {
-      curSim.reset();
-      setActiveKey(0);
-    }
-    if (step.loadRom) {
-      curSim.loadRom(step.loadRom.program);
-    }
-    if (step.setRam) {
-      for (const [addr, val] of Object.entries(step.setRam)) {
-        curSim.setRam(Number(addr), val);
-      }
-    }
-    if (step.setScreen) {
-      for (const [addr, val] of Object.entries(step.setScreen)) {
-        curSim.setScreen(Number(addr), val);
-      }
-    }
-    if (step.setKeyboard !== undefined) {
-      curSim.setKeyboard(step.setKeyboard);
-      setActiveKey(step.setKeyboard);
-    }
-    if (step.set) {
-      for (const [pin, val] of Object.entries(step.set)) {
-        curSim.setInput(pin, val);
-      }
-    }
-
-    switch (step.action) {
-      case 'eval':
-        curSim.eval();
-        break;
-      case 'tick':
-        curSim.tick();
-        break;
-      case 'tock':
-        curSim.tock();
-        break;
-      case 'ticktock':
-        curSim.tickTock();
-        break;
-      case 'cycles':
-        curSim.runCycles(step.cycles ?? 1);
-        break;
-    }
-
-    let stepPass = true;
-    const checks: Record<string, PinExpectationCheck> = {};
-
-    for (const outPin of curSim.outputs) {
-      const exp = step.expect?.[outPin.name];
-      if (exp !== undefined) {
-        const actual = curSim.getOutput(outPin.name);
-        const pass =
-          exp === '*' || (actual & maskBits(outPin.width)) === (exp & maskBits(outPin.width));
-        if (!pass) stepPass = false;
-        checks[outPin.name] = { expected: exp, actual, pass };
-      }
-    }
-
-    if (step.expectRam) {
-      for (const [addrStr, expVal] of Object.entries(step.expectRam)) {
-        const actual = curSim.getRam(Number(addrStr));
-        if ((actual & 0xffff) !== (expVal & 0xffff)) stepPass = false;
-      }
-    }
-    if (step.expectScreen) {
-      for (const [addrStr, expVal] of Object.entries(step.expectScreen)) {
-        const actual = curSim.getScreen(Number(addrStr));
-        if ((actual & 0xffff) !== (expVal & 0xffff)) stepPass = false;
-      }
-    }
-    if (step.expectReg) {
-      const regs = curSim.getCpuRegisters() ?? { A: 0, D: 0, PC: 0 };
-      if (step.expectReg.A !== undefined && (regs.A & 0xffff) !== (step.expectReg.A & 0xffff)) {
-        stepPass = false;
-      }
-      if (step.expectReg.D !== undefined && (regs.D & 0xffff) !== (step.expectReg.D & 0xffff)) {
-        stepPass = false;
-      }
-      if (step.expectReg.PC !== undefined && (regs.PC & 0x7fff) !== (step.expectReg.PC & 0x7fff)) {
-        stepPass = false;
-      }
-    }
+    const exec = executeLiveHdlTestStep(curSim, step);
+    if (exec.resetOccurred) setActiveKey(0);
+    if (exec.keyboardUpdated !== null) setActiveKey(exec.keyboardUpdated);
 
     const nextSnap = curSim.getLiveSignalSnapshot();
     setPrevSnapshot(prev);
@@ -370,16 +299,36 @@ export function useHdlLiveSim({
     setSnapshot(nextSnap);
     currentStepIndexRef.current = nextIdx;
     setCurrentStepIndex(nextIdx);
-    setLastStepStatus(stepPass ? 'pass' : 'fail');
+    setLastStepStatus(exec.pass ? 'pass' : 'fail');
     setLastStepLabel(step.label ?? `Step ${nextIdx + 1}`);
-    setOutputChecks(checks);
+    setOutputChecks(exec.checks);
     setVersion((v) => v + 1);
 
-    if ((!stepPass && pauseOnFailRef.current) || nextIdx >= steps.length - 1) {
+    if ((!exec.pass && pauseOnFailRef.current) || nextIdx >= steps.length - 1) {
       setIsPlaying(false);
     }
 
-    return stepPass;
+    return exec.pass;
+  }, []);
+
+  const jumpToFirstFail = useCallback((): FirstFailSearchResult | null => {
+    const curSim = simRef.current;
+    const steps = testStepsRef.current;
+    setIsPlaying(false);
+    if (!curSim || steps.length === 0) return null;
+
+    const result = runLiveSimToFirstFail(curSim, steps);
+    setActiveKey(result.activeKey);
+    setPrevSnapshot(result.prevSnapshot);
+    snapshotRef.current = result.snapshot;
+    setSnapshot(result.snapshot);
+    currentStepIndexRef.current = result.stepIndex;
+    setCurrentStepIndex(result.stepIndex);
+    setLastStepStatus(result.pass ? 'pass' : 'fail');
+    setLastStepLabel(result.stepLabel);
+    setOutputChecks(result.checks);
+    setVersion((v) => v + 1);
+    return result;
   }, []);
 
   const stepNextTestRef = useRef(stepNextTest);
@@ -447,9 +396,11 @@ export function useHdlLiveSim({
     isPlaying,
     playSpeedMs,
     pauseOnFail,
+    enableJumpToFail,
     setPlaySpeedMs,
     setPauseOnFail,
     stepNextTest,
+    jumpToFirstFail,
     resetTestStepper,
     playTestStepper,
     pauseTestStepper,

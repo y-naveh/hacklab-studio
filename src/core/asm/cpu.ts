@@ -6,6 +6,7 @@ export const SCREEN_END = 24575;
 export const SCREEN_WIDTH = 512;
 export const SCREEN_HEIGHT = 256;
 export const KBD_ADDRESS = 24576;
+export const CPU_HISTORY_CAPACITY = 500;
 
 export const CYCLE_FLAG_IS_C = 1;
 export const CYCLE_FLAG_HAS_JUMP = 2;
@@ -30,6 +31,7 @@ export interface StepResult {
 export interface CpuRunOptions {
   stopOnHaltLoop?: boolean;
   trackModified?: boolean;
+  recordHistory?: boolean;
   breakpoints?: ReadonlySet<number>;
 }
 
@@ -56,6 +58,18 @@ export class HackCPU {
   /** Debugger tracking of modified RAM addresses. */
   public lastWrittenRamAddr = -1;
   public readonly modifiedRam = new Set<number>();
+
+  /** Optional lightweight 500-step ring buffer for debugger Step Back (disabled by default for zero test-runner overhead). */
+  public recordHistory = false;
+  private readonly histPrevA = new Int16Array(CPU_HISTORY_CAPACITY);
+  private readonly histPrevD = new Int16Array(CPU_HISTORY_CAPACITY);
+  private readonly histPrevPC = new Uint16Array(CPU_HISTORY_CAPACITY);
+  private readonly histPrevCycles = new Float64Array(CPU_HISTORY_CAPACITY);
+  private readonly histPrevLastWritten = new Int32Array(CPU_HISTORY_CAPACITY);
+  private readonly histWriteAddr = new Int32Array(CPU_HISTORY_CAPACITY);
+  private readonly histWritePrevVal = new Int16Array(CPU_HISTORY_CAPACITY);
+  private histHead = 0;
+  private histCount = 0;
 
   constructor(rom?: Uint16Array, ram?: Int16Array) {
     this.rom = rom ?? new Uint16Array(0);
@@ -94,6 +108,67 @@ export class HackCPU {
     this.screenVersion++;
     this.lastWrittenRamAddr = -1;
     this.modifiedRam.clear();
+    this.clearHistory();
+  }
+
+  public clearHistory(): void {
+    this.histHead = 0;
+    this.histCount = 0;
+  }
+
+  public get historyLength(): number {
+    return this.histCount;
+  }
+
+  public get canStepBack(): boolean {
+    return this.histCount > 0;
+  }
+
+  private pushHistory(
+    prevA: number,
+    prevD: number,
+    prevPC: number,
+    prevCycles: number,
+    prevLastWritten: number,
+    writeAddr: number,
+    writePrevVal: number
+  ): void {
+    const idx = this.histHead;
+    this.histPrevA[idx] = prevA;
+    this.histPrevD[idx] = prevD;
+    this.histPrevPC[idx] = prevPC;
+    this.histPrevCycles[idx] = prevCycles;
+    this.histPrevLastWritten[idx] = prevLastWritten;
+    this.histWriteAddr[idx] = writeAddr;
+    this.histWritePrevVal[idx] = writePrevVal;
+    this.histHead = (idx + 1) % CPU_HISTORY_CAPACITY;
+    if (this.histCount < CPU_HISTORY_CAPACITY) {
+      this.histCount++;
+    }
+  }
+
+  /**
+   * Reverts one executed cycle using the lightweight ring buffer.
+   * Restores A, D, PC, cycles, lastWrittenRamAddr, and any single modified RAM/Screen word.
+   */
+  public stepBack(): boolean {
+    if (this.histCount === 0) return false;
+    this.histCount--;
+    this.histHead = (this.histHead - 1 + CPU_HISTORY_CAPACITY) % CPU_HISTORY_CAPACITY;
+    const idx = this.histHead;
+
+    this.A = this.histPrevA[idx];
+    this.D = this.histPrevD[idx];
+    this.PC = this.histPrevPC[idx];
+    this.cycles = this.histPrevCycles[idx];
+    this.lastWrittenRamAddr = this.histPrevLastWritten[idx];
+    this.lastError = null;
+
+    const writeAddr = this.histWriteAddr[idx];
+    if (writeAddr >= 0) {
+      this.writeRam(writeAddr, this.histWritePrevVal[idx]);
+    }
+    return true;
   }
 
   public readRam(address: number): number {
@@ -156,7 +231,7 @@ export class HackCPU {
    *  -1 = PC out of ROM bounds
    *  -2 = Invalid RAM address read/write
    */
-  public executeCycle(trackModified = false): number {
+  public executeCycle(trackModified = false, recordHistory = this.recordHistory): number {
     const pc = this.PC;
     if (pc < 0 || pc >= this.rom.length) {
       this.lastError = `PC out of ROM bounds: ${pc}`;
@@ -164,10 +239,14 @@ export class HackCPU {
     }
 
     const instr = this.rom[pc];
-    this.lastWrittenRamAddr = -1;
+    const prevLastWritten = this.lastWrittenRamAddr;
 
     // A-instruction (bit 15 === 0)
     if ((instr & 0x8000) === 0) {
+      if (recordHistory) {
+        this.pushHistory(this.A, this.D, pc, this.cycles, prevLastWritten, -1, 0);
+      }
+      this.lastWrittenRamAddr = -1;
       this.A = instr; // 0..32767 is identical in signed 16-bit
       this.PC = (pc + 1) & 0x7fff;
       this.cycles++;
@@ -191,6 +270,11 @@ export class HackCPU {
       y = this.ram[oldA];
     }
 
+    if ((dest & 1) !== 0 && (oldA < 0 || oldA > MAX_RAM_ADDRESS)) {
+      this.lastError = `Invalid RAM write at address ${oldA} (valid range: 0..${MAX_RAM_ADDRESS}).`;
+      return -2;
+    }
+
     // Exact 6-bit ALU equations (zx, nx, zy, ny, f, no)
     let x = this.D;
     if (comp6 & 0x20) x = 0; // zx
@@ -201,12 +285,23 @@ export class HackCPU {
     if (comp6 & 0x01) out = ~out; // no
     out = (out << 16) >> 16; // signed 16-bit two's complement
 
+    if (recordHistory) {
+      const writesRam = (dest & 1) !== 0 && oldA < KBD_ADDRESS;
+      this.pushHistory(
+        oldA,
+        this.D,
+        pc,
+        this.cycles,
+        prevLastWritten,
+        writesRam ? oldA : -1,
+        writesRam ? this.ram[oldA] : 0
+      );
+    }
+
+    this.lastWrittenRamAddr = -1;
+
     // Simultaneous rising-edge writes: RAM[oldA], D, A, and PC all sample oldA
     if (dest & 1) {
-      if (oldA < 0 || oldA > MAX_RAM_ADDRESS) {
-        this.lastError = `Invalid RAM write at address ${oldA} (valid range: 0..${MAX_RAM_ADDRESS}).`;
-        return -2;
-      }
       // KBD (24576) is hardware read-only when written by CPU
       if (oldA < KBD_ADDRESS) {
         if (oldA >= SCREEN_BASE) {
@@ -277,9 +372,9 @@ export class HackCPU {
     return false;
   }
 
-  public step(trackModified = false): StepResult {
+  public step(trackModified = false, recordHistory = this.recordHistory): StepResult {
     const pcBefore = this.PC;
-    const flags = this.executeCycle(trackModified);
+    const flags = this.executeCycle(trackModified, recordHistory);
     if (flags < 0) {
       return {
         ok: false,
@@ -309,6 +404,7 @@ export class HackCPU {
   ): { steps: number; stopped: boolean; reason?: 'halt' | 'eof' | 'error' | 'breakpoint' } {
     const stopOnHaltLoop = options.stopOnHaltLoop ?? false;
     const trackModified = options.trackModified ?? false;
+    const recordHistory = options.recordHistory ?? this.recordHistory;
     const breakpoints = options.breakpoints;
     let steps = 0;
 
@@ -322,7 +418,7 @@ export class HackCPU {
       if (stopOnHaltLoop && this.isAtHaltLoop()) {
         return { steps, stopped: true, reason: 'halt' };
       }
-      const flags = this.executeCycle(trackModified);
+      const flags = this.executeCycle(trackModified, recordHistory);
       if (flags < 0) {
         return { steps, stopped: true, reason: 'error' };
       }

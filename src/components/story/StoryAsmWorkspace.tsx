@@ -35,6 +35,7 @@ interface StoryAsmWorkspaceProps {
   progress: StoredLevelProgress | undefined;
   fontSize: number;
   numberFormat: NumberFormat;
+  autocompleteEnabled?: boolean;
   onChangeNumberFormat: (fmt: NumberFormat) => void;
   onSaveProgress: (levelId: string, next: StoredLevelProgress) => Promise<void>;
   onBack: () => void;
@@ -47,6 +48,7 @@ export function StoryAsmWorkspace({
   progress,
   fontSize,
   numberFormat,
+  autocompleteEnabled = true,
   onChangeNumberFormat,
   onSaveProgress,
   onBack,
@@ -319,6 +321,7 @@ export function StoryAsmWorkspace({
               breakpointLines={breakpointLines}
               onToggleBreakpointLine={handleToggleBreakpointLine}
               fontSize={fontSize}
+              autocompleteEnabled={autocompleteEnabled}
             />
             </div>
           </div>

@@ -35,6 +35,7 @@ interface CodeEditorProps {
   breakpointLines?: ReadonlySet<number>;
   onToggleBreakpointLine?: (line: number) => void;
   fontSize?: number;
+  autocompleteEnabled?: boolean;
   hdlConfig?: HdlEditorConfig;
 }
 
@@ -158,6 +159,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
     breakpointLines,
     onToggleBreakpointLine,
     fontSize = 13,
+    autocompleteEnabled = true,
     hdlConfig,
   },
   ref
@@ -168,6 +170,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
   const onRunRef = useRef(onRunShortcut);
   const onToggleBreakpointRef = useRef(onToggleBreakpointLine);
   const langComp = useRef(new Compartment());
+  const autocompleteComp = useRef(new Compartment());
   const themeComp = useRef(new Compartment());
 
   onChangeRef.current = onChange;
@@ -193,18 +196,28 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
   const buildLanguageExtensions = () => {
     if (language === 'hdl') {
       const cfg = hdlConfig ?? {};
-      return [
-        hdlSyntaxExtension,
-        autocompletion({ override: [createHdlAutocompleteSource(cfg)] }),
-        createHdlLinter(cfg),
-      ];
+      return [hdlSyntaxExtension, createHdlLinter(cfg)];
     }
     return [
       asmSyntaxExtension,
       activePcLineField,
       createAsmBreakpointGutter(onToggleBreakpointRef),
-      autocompletion({ override: [createAsmAutocompleteSource()] }),
       createAsmLinter(),
+    ];
+  };
+
+  const buildAutocompleteExtension = () => {
+    if (!autocompleteEnabled) return [];
+    if (language === 'hdl') {
+      const cfg = hdlConfig ?? {};
+      return [
+        autocompletion({ override: [createHdlAutocompleteSource(cfg)] }),
+        keymap.of(completionKeymap),
+      ];
+    }
+    return [
+      autocompletion({ override: [createAsmAutocompleteSource()] }),
+      keymap.of(completionKeymap),
     ];
   };
 
@@ -240,7 +253,8 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
         indentOnInput(),
         lintGutter(),
         runKeymap,
-        keymap.of([...completionKeymap, ...defaultKeymap, ...historyKeymap, indentWithTab]),
+        autocompleteComp.current.of(buildAutocompleteExtension()),
+        keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
         themeComp.current.of(buildEditorTheme(fontSize)),
         langComp.current.of(buildLanguageExtensions()),
         EditorView.updateListener.of((update) => {
@@ -269,6 +283,16 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [language, hdlConfig]);
+
+  // Dynamically enable/disable autocomplete without disrupting text, cursor, or history
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: autocompleteComp.current.reconfigure(buildAutocompleteExtension()),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autocompleteEnabled, language, hdlConfig]);
 
   // Reconfigure font size theme
   useEffect(() => {

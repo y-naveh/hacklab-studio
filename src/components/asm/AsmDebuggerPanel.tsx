@@ -5,6 +5,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  StepBack,
   StepForward,
   X,
 } from 'lucide-react';
@@ -50,6 +51,19 @@ const QUICK_JUMPS = [
   { label: 'SCREEN', addr: SCREEN_BASE },
   { label: 'KBD', addr: KBD_ADDRESS },
 ];
+
+export function toBin16Grouped(val: number): string {
+  const bits = (val & 0xffff).toString(2).padStart(16, '0');
+  return `${bits.slice(0, 4)} ${bits.slice(4, 8)} ${bits.slice(8, 12)} ${bits.slice(12, 16)}`;
+}
+
+function toHex16(val: number): string {
+  return `0x${(val & 0xffff).toString(16).toUpperCase().padStart(4, '0')}`;
+}
+
+function formatHoverBinarySummary(val: number): string {
+  return `${val} · ${toHex16(val)} · ${toBin16Grouped(val)}`;
+}
 
 function formatRamCellLabel(addr: number, addrToVarName: Record<number, string>): string {
   if (addr <= 15) return `R${addr} (${addr})`;
@@ -155,7 +169,12 @@ export function AsmDebuggerPanel({
   onClearBreakpoints,
   debugTestCases = [],
 }: AsmDebuggerPanelProps) {
-  const cpuRef = useRef<HackCPU>(new HackCPU());
+  const cpuRef = useRef<HackCPU | null>(null);
+  if (!cpuRef.current) {
+    const instance = new HackCPU();
+    instance.recordHistory = true;
+    cpuRef.current = instance;
+  }
   const [assembled, setAssembled] = useState<AssembleResult>(() => assemble(source));
   const [runningMode, setRunningMode] = useState<'idle' | 'normal' | 'fast'>('idle');
   const [speedHz, setSpeedHz] = useState(30);
@@ -168,6 +187,7 @@ export function AsmDebuggerPanel({
   const [statusKind, setStatusKind] = useState<'info' | 'breakpoint' | 'error'>('info');
   const [lastStepTrace, setLastStepTrace] = useState<string | null>(null);
   const [changedRegs, setChangedRegs] = useState<ChangedRegsState>(NO_CHANGED_REGS);
+  const [hoveredRamAddr, setHoveredRamAddr] = useState<number | null>(null);
 
   // Local breakpoint fallback when not controlled by parent
   const [internalBpLines, setInternalBpLines] = useState<Set<number>>(() => new Set());
@@ -279,7 +299,7 @@ export function AsmDebuggerPanel({
   };
 
   const syncPcLine = (asm: AssembleResult) => {
-    const pc = cpuRef.current.PC;
+    const pc = cpuRef.current!.PC;
     if (asm.ok && pc >= 0 && pc < asm.romToLine.length) {
       onActivePcLineChange?.(asm.romToLine[pc]);
     } else {
@@ -308,7 +328,8 @@ export function AsmDebuggerPanel({
     setRunningMode('idle');
     const res = assemble(src);
     setAssembled(res);
-    const cpu = cpuRef.current;
+    const cpu = cpuRef.current!;
+    cpu.recordHistory = true;
     cpu.reset(res.ok ? res.rom : new Uint16Array(0));
 
     let nextKey = 0;
@@ -371,7 +392,7 @@ export function AsmDebuggerPanel({
     let lastTime = performance.now();
 
     const frame = (now: number) => {
-      const cpu = cpuRef.current;
+      const cpu = cpuRef.current!;
       const dt = Math.max(1, now - lastTime);
       lastTime = now;
 
@@ -389,6 +410,7 @@ export function AsmDebuggerPanel({
       const res = cpu.runBatch(batchSize, {
         stopOnHaltLoop: runningMode === 'normal',
         trackModified: true,
+        recordHistory: true,
         breakpoints: romBreakpointsRef.current,
       });
 
@@ -468,14 +490,14 @@ export function AsmDebuggerPanel({
   const handleStep = () => {
     if (!assembled.ok) return;
     setRunningMode('idle');
-    const cpu = cpuRef.current;
+    const cpu = cpuRef.current!;
     const beforeA = cpu.A;
     const beforeD = cpu.D;
     const beforeM = cpu.getM();
     const beforePC = cpu.PC;
     const ins = assembled.instructions[beforePC];
 
-    const res = cpu.step(true);
+    const res = cpu.step(true, true);
     setChangedRegs({
       A: cpu.A !== beforeA,
       D: cpu.D !== beforeD,
@@ -495,9 +517,38 @@ export function AsmDebuggerPanel({
     setTickVersion((v) => v + 1);
   };
 
+  const handleStepBack = () => {
+    if (!assembled.ok || runningMode !== 'idle') return;
+    const cpu = cpuRef.current!;
+    if (!cpu.canStepBack) return;
+
+    const beforeA = cpu.A;
+    const beforeD = cpu.D;
+    const beforeM = cpu.getM();
+    const beforePC = cpu.PC;
+
+    const ok = cpu.stepBack();
+    if (!ok) return;
+
+    setChangedRegs({
+      A: cpu.A !== beforeA,
+      D: cpu.D !== beforeD,
+      M: cpu.getM() !== beforeM,
+      PC: cpu.PC !== beforePC,
+    });
+    setStatusKind('info');
+    setStatusMsg(null);
+    const restoredIns = assembled.instructions[cpu.PC];
+    setLastStepTrace(
+      `Stepped back → PC ${cpu.PC}${restoredIns ? `: ${restoredIns.rawText}` : ''} (cycle ${cpu.cycles.toLocaleString()})`
+    );
+    syncPcLine(assembled);
+    setTickVersion((v) => v + 1);
+  };
+
   const handleKeyChange = (code: number) => {
     setActiveKey(code);
-    cpuRef.current.setKey(code);
+    cpuRef.current!.setKey(code);
     setTickVersion((v) => v + 1);
   };
 
@@ -515,7 +566,7 @@ export function AsmDebuggerPanel({
     const nextIdx = phaseIndex + 1;
     if (nextIdx >= selectedTest.steps.length) return;
     const step = selectedTest.steps[nextIdx];
-    const cpu = cpuRef.current;
+    const cpu = cpuRef.current!;
     const kbdVal = applyRamMap(cpu, step.in);
     if (kbdVal !== null) {
       setActiveKey(kbdVal);
@@ -529,7 +580,7 @@ export function AsmDebuggerPanel({
     setTickVersion((v) => v + 1);
   };
 
-  const cpu = cpuRef.current;
+  const cpu = cpuRef.current!;
   const visibleRamRows = 24;
   const safeBase = Math.max(0, Math.min(MAX_RAM_ADDRESS - visibleRamRows + 1, ramBase));
   const nextStepText = describeNextInstruction(cpu.PC, assembled, addrToVarName, pcToLabel);
@@ -541,8 +592,20 @@ export function AsmDebuggerPanel({
       <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/80 p-2">
         <button
           type="button"
+          disabled={!assembled.ok || runningMode !== 'idle' || !cpu.canStepBack}
+          onClick={handleStepBack}
+          title="Step back 1 cycle"
+          className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          <StepBack className="h-3.5 w-3.5 text-sky-400" />
+          Step Back
+        </button>
+
+        <button
+          type="button"
           disabled={!assembled.ok}
           onClick={handleStep}
+          title="Step forward 1 cycle"
           className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700 disabled:opacity-40"
         >
           <StepForward className="h-3.5 w-3.5 text-amber-400" />
@@ -684,29 +747,74 @@ export function AsmDebuggerPanel({
         </div>
       )}
 
-      {/* Registers */}
-      <div className="grid grid-cols-5 gap-1.5 font-mono-code">
-        {[
-          { label: 'A', val: cpu.A, changed: changedRegs.A },
-          { label: 'D', val: cpu.D, changed: changedRegs.D },
-          { label: 'PC', val: cpu.PC, changed: changedRegs.PC },
-          { label: 'M', val: cpu.getM(), changed: changedRegs.M },
-          { label: 'Cycles', val: cpu.cycles, changed: false },
-        ].map((reg) => (
+      {/* Registers (16-bit A / D / M with grouped binary + PC & Cycles) */}
+      <div className="space-y-1.5 font-mono-code">
+        <div className="grid grid-cols-3 gap-1.5">
+          {[
+            { label: 'A', val: cpu.A, changed: changedRegs.A },
+            { label: 'D', val: cpu.D, changed: changedRegs.D },
+            { label: 'M', val: cpu.getM(), changed: changedRegs.M },
+          ].map((reg) => (
+            <div
+              key={reg.label}
+              title={`${reg.label} = ${formatHoverBinarySummary(reg.val)}`}
+              className={`rounded border px-2 py-1.5 text-center transition-colors ${
+                reg.changed
+                  ? 'border-amber-400/70 bg-amber-500/15 ring-1 ring-amber-400/30'
+                  : 'border-slate-800 bg-slate-950/80'
+              }`}
+            >
+              <div className="flex items-center justify-between text-[10px] text-slate-500">
+                <span className="font-semibold text-slate-400">{reg.label}</span>
+                <span>{toHex16(reg.val)}</span>
+              </div>
+              <div
+                className={`text-sm leading-tight font-semibold ${
+                  reg.changed ? 'text-amber-200' : 'text-emerald-300'
+                }`}
+              >
+                {reg.val}
+              </div>
+              <div className="mt-0.5 truncate text-[10px] tracking-tight text-slate-500">
+                {toBin16Grouped(reg.val)}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5">
           <div
-            key={reg.label}
-            className={`rounded border px-2 py-1.5 text-center transition-colors ${
-              reg.changed
+            className={`flex items-center justify-between rounded border px-2.5 py-1 transition-colors ${
+              changedRegs.PC
                 ? 'border-amber-400/70 bg-amber-500/15 ring-1 ring-amber-400/30'
                 : 'border-slate-800 bg-slate-950/80'
             }`}
           >
-            <div className="text-[10px] text-slate-500">{reg.label}</div>
-            <div className={`font-semibold ${reg.changed ? 'text-amber-200' : 'text-emerald-300'}`}>
-              {reg.val}
-            </div>
+            <span className="text-[10px] font-semibold text-slate-400">PC</span>
+            <span className={`font-semibold ${changedRegs.PC ? 'text-amber-200' : 'text-emerald-300'}`}>
+              {cpu.PC}
+              {pcToLabel[cpu.PC] && (
+                <span className="ml-1.5 rounded bg-slate-800 px-1 py-0.5 text-[9px] text-amber-300">
+                  {pcToLabel[cpu.PC]}
+                </span>
+              )}
+            </span>
           </div>
-        ))}
+          <div className="flex items-center justify-between rounded border border-slate-800 bg-slate-950/80 px-2.5 py-1">
+            <span className="text-[10px] font-semibold text-slate-400">Cycles</span>
+            <span className="font-semibold text-emerald-300">
+              {cpu.cycles.toLocaleString()}
+              {cpu.historyLength > 0 && (
+                <span
+                  className="ml-1.5 text-[10px] font-normal text-slate-500"
+                  title={`${cpu.historyLength} step${cpu.historyLength === 1 ? '' : 's'} available in Step Back buffer`}
+                >
+                  (↶{cpu.historyLength})
+                </span>
+              )}
+            </span>
+          </div>
+        </div>
       </div>
 
       {/* Live Step-by-Step Execution Trace Strip */}
@@ -744,7 +852,8 @@ export function AsmDebuggerPanel({
               return (
                 <div
                   key={v.address}
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+                  title={`${v.address}(${v.name}) = ${formatHoverBinarySummary(val)}`}
+                  className={`group relative inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
                     isJustWritten
                       ? 'border-emerald-400/80 bg-emerald-500/20 text-emerald-100 ring-1 ring-emerald-400/40'
                       : isModified
@@ -759,7 +868,7 @@ export function AsmDebuggerPanel({
                       setRamJumpInput(String(v.address));
                       setSubTab('ram');
                     }}
-                    title={`Jump RAM Inspector to RAM[${v.address}] (${v.name})`}
+                    title={`Jump to RAM[${v.address}] · ${formatHoverBinarySummary(val)}`}
                     className="font-semibold text-violet-300 hover:text-violet-200 hover:underline"
                   >
                     {v.address}({v.name})
@@ -768,6 +877,7 @@ export function AsmDebuggerPanel({
                   <input
                     type="number"
                     aria-label={`Value of ${v.address}(${v.name})`}
+                    title={formatHoverBinarySummary(val)}
                     value={val}
                     onChange={(e) => {
                       const n = Number(e.target.value);
@@ -778,6 +888,14 @@ export function AsmDebuggerPanel({
                     }}
                     className="w-16 rounded border border-transparent bg-transparent px-1 text-right text-emerald-300 hover:border-slate-700 focus:border-emerald-500 focus:bg-slate-900 focus:outline-none"
                   />
+                  {/* Instant 16-bit binary + hex hover popover */}
+                  <div className="pointer-events-none invisible absolute bottom-full left-1/2 z-30 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] text-slate-200 opacity-0 shadow-xl transition-opacity group-hover:visible group-hover:opacity-100">
+                    <span className="text-emerald-300">{val}</span>
+                    <span className="mx-1 text-slate-500">·</span>
+                    <span className="text-sky-300">{toHex16(val)}</span>
+                    <span className="mx-1 text-slate-500">·</span>
+                    <span className="text-slate-300">{toBin16Grouped(val)}</span>
+                  </div>
                 </div>
               );
             })}
@@ -853,7 +971,10 @@ export function AsmDebuggerPanel({
             </form>
           </div>
 
-          <div className="max-h-72 overflow-y-auto rounded border border-slate-800">
+          <div
+            className="max-h-72 overflow-y-auto rounded border border-slate-800"
+            onMouseLeave={() => setHoveredRamAddr(null)}
+          >
             <table className="w-full border-collapse font-mono-code text-[11px]">
               <thead className="sticky top-0 bg-slate-900 text-slate-400">
                 <tr>
@@ -869,15 +990,18 @@ export function AsmDebuggerPanel({
                   const isModified = cpu.modifiedRam.has(addr);
                   const isLast = cpu.lastWrittenRamAddr === addr;
                   const isVar = Boolean(addrToVarName[addr]);
+                  const cellLabel = formatRamCellLabel(addr, addrToVarName);
                   return (
                     <tr
                       key={addr}
+                      title={`${cellLabel}: ${formatHoverBinarySummary(val)}`}
+                      onMouseEnter={() => setHoveredRamAddr(addr)}
                       className={
                         isLast
-                          ? 'bg-emerald-500/20'
+                          ? 'bg-emerald-500/20 hover:bg-emerald-500/25'
                           : isModified
-                            ? 'bg-amber-500/10'
-                            : 'bg-slate-950/30'
+                            ? 'bg-amber-500/10 hover:bg-amber-500/15'
+                            : 'bg-slate-950/30 hover:bg-slate-900/70'
                       }
                     >
                       <td
@@ -885,11 +1009,12 @@ export function AsmDebuggerPanel({
                           isVar ? 'font-semibold text-violet-300' : 'text-slate-400'
                         }`}
                       >
-                        {formatRamCellLabel(addr, addrToVarName)}
+                        {cellLabel}
                       </td>
                       <td className="border-b border-slate-800/60 px-2 py-0.5">
                         <input
                           type="number"
+                          title={formatHoverBinarySummary(val)}
                           value={val}
                           onChange={(e) => {
                             const n = Number(e.target.value);
@@ -902,13 +1027,35 @@ export function AsmDebuggerPanel({
                         />
                       </td>
                       <td className="border-b border-slate-800/60 px-2 py-0.5 text-slate-400">
-                        0x{(val & 0xffff).toString(16).toUpperCase().padStart(4, '0')}
+                        {toHex16(val)}
                       </td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
+          </div>
+
+          {/* Live 16-Bit Binary Hover Inspector Strip */}
+          <div className="flex items-center justify-between gap-2 rounded border border-slate-800/90 bg-slate-950/80 px-2.5 py-1 font-mono-code text-[11px]">
+            {hoveredRamAddr !== null ? (
+              <>
+                <span className="truncate text-slate-400">
+                  RAM[{formatRamCellLabel(hoveredRamAddr, addrToVarName)}]
+                </span>
+                <span className="shrink-0 text-slate-200">
+                  <span className="text-emerald-300">{cpu.ram[hoveredRamAddr]}</span>
+                  <span className="mx-1.5 text-slate-600">·</span>
+                  <span className="text-sky-300">{toHex16(cpu.ram[hoveredRamAddr])}</span>
+                  <span className="mx-1.5 text-slate-600">·</span>
+                  <span className="text-amber-200">{toBin16Grouped(cpu.ram[hoveredRamAddr])}</span>
+                </span>
+              </>
+            ) : (
+              <span className="text-[10px] text-slate-500">
+                Hover any RAM row or variable pill to inspect 16-bit hex &amp; grouped binary
+              </span>
+            )}
           </div>
         </div>
       )}

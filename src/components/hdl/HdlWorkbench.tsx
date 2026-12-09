@@ -28,7 +28,9 @@ import {
   VANILLA_HDL_SAMPLE_TST,
 } from '../../core/hdl/samples';
 import {
+  clearStoredSchematicLayout,
   hdlToSchematic,
+  loadStoredSchematicLayout,
   SchematicGraph,
   SchematicPinPositions,
 } from '../../core/hdl/schematic';
@@ -63,6 +65,8 @@ function getDefaultHdlSuite(): HdlTestSuite {
 interface HdlWorkbenchProps {
   fontSize: number;
   numberFormat: NumberFormat;
+  autocompleteEnabled?: boolean;
+  showJumpToFail?: boolean;
   onChangeNumberFormat: (fmt: NumberFormat) => void;
   externalDrops?: Array<{
     kind: 'hdl' | 'hdltest' | 'tst' | 'cmp' | 'hack';
@@ -76,6 +80,8 @@ interface HdlWorkbenchProps {
 export function HdlWorkbench({
   fontSize,
   numberFormat,
+  autocompleteEnabled = true,
+  showJumpToFail = true,
   onChangeNumberFormat,
   externalDrops = [],
   onConsumeExternalDrops,
@@ -202,6 +208,19 @@ export function HdlWorkbench({
   }, [externalDrops, onConsumeExternalDrops]);
 
   const parsedChip = useMemo(() => parseHDL(code).chip, [code]);
+  const layoutStorageKey = `hacklab.studio.schematicLayout.workbench.${parsedChip?.name || 'default'}`;
+
+  // Hydrate persisted schematic layout whenever the active workbench chip key changes
+  useEffect(() => {
+    const stored = loadStoredSchematicLayout(layoutStorageKey);
+    if (stored) {
+      nodePositionsRef.current = stored.nodes;
+      pinPositionsRef.current = stored.pins;
+    } else {
+      nodePositionsRef.current = {};
+      pinPositionsRef.current = { in: {}, out: {} };
+    }
+  }, [layoutStorageKey]);
 
   const hdlEditorConfig: HdlEditorConfig = useMemo(
     () => ({
@@ -218,6 +237,7 @@ export function HdlWorkbench({
     source: code,
     compileOptions: sandboxCompileOptions,
     testSteps: suite.steps,
+    enableJumpToFail: showJumpToFail,
   });
 
   const liveCompileStatus = useMemo(() => {
@@ -235,6 +255,16 @@ export function HdlWorkbench({
       setEditorView('code');
       setSchematicErrorBanner(null);
       return;
+    }
+    const stored = loadStoredSchematicLayout(layoutStorageKey);
+    if (
+      stored &&
+      Object.keys(nodePositionsRef.current).length === 0 &&
+      Object.keys(pinPositionsRef.current.in).length === 0 &&
+      Object.keys(pinPositionsRef.current.out).length === 0
+    ) {
+      nodePositionsRef.current = stored.nodes;
+      pinPositionsRef.current = stored.pins;
     }
     const res = hdlToSchematic(code, {
       customChips,
@@ -315,6 +345,7 @@ export function HdlWorkbench({
     setTstResult(null);
     setImportError(null);
     setSchematicErrorBanner(null);
+    clearStoredSchematicLayout(layoutStorageKey);
     nodePositionsRef.current = {};
     pinPositionsRef.current = { in: {}, out: {} };
     if (editorView === 'schematic') {
@@ -533,6 +564,7 @@ export function HdlWorkbench({
               compileStatus={liveCompileStatus}
               liveSim={liveSim}
               numberFormat={numberFormat}
+              layoutStorageKey={layoutStorageKey}
             />
           ) : (
             <CodeEditor
@@ -544,6 +576,7 @@ export function HdlWorkbench({
               }}
               onRunShortcut={handleRun}
               fontSize={fontSize}
+              autocompleteEnabled={autocompleteEnabled}
               hdlConfig={hdlEditorConfig}
             />
           )}

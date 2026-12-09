@@ -7,6 +7,9 @@ export interface StudioSettings {
   fontSize: number;
   numberFormat: NumberFormat;
   progressiveLock: boolean;
+  hdlAutocompleteEnabled: boolean;
+  asmAutocompleteEnabled: boolean;
+  showJumpToFail: boolean;
 }
 
 interface SettingsModalProps {
@@ -109,7 +112,7 @@ export function SettingsModal({
           {/* Editor Preferences */}
           <section className="space-y-3">
             <h3 className="text-xs font-semibold tracking-wider text-slate-400 uppercase">
-              Editor &amp; Display
+              Editor Preferences
             </h3>
 
             <div className="flex items-center justify-between">
@@ -149,6 +152,72 @@ export function SettingsModal({
                   </button>
                 ))}
               </div>
+            </div>
+
+            <div className="space-y-2 pt-1">
+              <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2">
+                <div>
+                  <div className="text-xs font-medium text-slate-200">HDL Autocomplete</div>
+                  <div className="text-[11px] text-slate-400">
+                    Suggest chip names, pinouts, and part snippets while typing HDL
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.hdlAutocompleteEnabled}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      ...settings,
+                      hdlAutocompleteEnabled: e.target.checked,
+                    })
+                  }
+                  className="h-4 w-4 shrink-0 accent-emerald-500"
+                />
+              </label>
+
+              <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2">
+                <div>
+                  <div className="text-xs font-medium text-slate-200">ASM Autocomplete</div>
+                  <div className="text-[11px] text-slate-400">
+                    Suggest file <code className="font-mono-code">(LABEL)</code>s &amp; variables after{' '}
+                    <code className="font-mono-code">@</code>, and jumps after{' '}
+                    <code className="font-mono-code">;</code>
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.asmAutocompleteEnabled}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      ...settings,
+                      asmAutocompleteEnabled: e.target.checked,
+                    })
+                  }
+                  className="h-4 w-4 shrink-0 accent-sky-500"
+                />
+              </label>
+
+              <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2">
+                <div>
+                  <div className="text-xs font-medium text-slate-200">
+                    HDL Jump to Fail &amp; Auto-Pause
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Show the Jump to Fail button in Live Sim / Sandbox and pause playback on failing steps
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.showJumpToFail}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      ...settings,
+                      showJumpToFail: e.target.checked,
+                    })
+                  }
+                  className="h-4 w-4 shrink-0 accent-rose-500"
+                />
+              </label>
             </div>
           </section>
 

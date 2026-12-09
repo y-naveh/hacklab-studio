@@ -61,6 +61,7 @@ function getDefaultSuite(): TestSuite {
 interface AsmWorkbenchProps {
   fontSize: number;
   numberFormat: NumberFormat;
+  autocompleteEnabled?: boolean;
   onChangeNumberFormat: (fmt: NumberFormat) => void;
   externalDrops?: Array<{
     kind: 'asm' | 'hacktest' | 'tst' | 'cmp';
@@ -74,6 +75,7 @@ interface AsmWorkbenchProps {
 export function AsmWorkbench({
   fontSize,
   numberFormat,
+  autocompleteEnabled = true,
   onChangeNumberFormat,
   externalDrops = [],
   onConsumeExternalDrops,
@@ -368,6 +370,7 @@ export function AsmWorkbench({
             breakpointLines={breakpointLines}
             onToggleBreakpointLine={handleToggleBreakpointLine}
             fontSize={fontSize}
+            autocompleteEnabled={autocompleteEnabled}
           />
             </div>
           </div>

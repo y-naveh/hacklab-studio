@@ -4,7 +4,10 @@ import {
   BoxSelect,
   CheckCircle2,
   Clock,
+  Download,
+  Focus,
   Hand,
+  Image as ImageIcon,
   LayoutGrid,
   Magnet,
   Maximize2,
@@ -14,6 +17,7 @@ import {
   Redo2,
   RotateCcw,
   Search,
+  SkipForward,
   StepForward,
   Trash2,
   Undo2,
@@ -35,17 +39,23 @@ import { formatBusValue } from '../../core/hdl/runner';
 import {
   autoLayoutSchematic,
   buildCustomChipSpecMap,
+  clearStoredSchematicLayout,
   evaluateSchematicEdgeSignals,
   extractGraphPinPositions,
+  extractSchematicClipboard,
   formatSlice,
+  getEdgeSignalNetKey,
   getNodeDimensions,
   getTerminalDimensions,
   NODE_HEADER_H,
   NODE_PIN_OFFSET_Y,
   NODE_PIN_ROW_H,
+  pasteSchematicClipboard,
   resolveEdgeWireNames,
   resolveSchematicChipSpec,
+  saveStoredSchematicLayout,
   SchematicChipSpec,
+  SchematicClipboard,
   SchematicEdge,
   SchematicEdgeSignal,
   SchematicEndpoint,
@@ -99,6 +109,7 @@ interface HdlSchematicEditorProps {
   };
   liveSim?: HdlLiveSimController;
   numberFormat?: NumberFormat;
+  layoutStorageKey?: string;
 }
 
 interface PortDescriptor {
@@ -160,6 +171,8 @@ type ActiveInteraction =
   | {
       kind: 'groupDrag';
       anchorKey: string;
+      wasAlreadySelected: boolean;
+      hasMoved: boolean;
       startWorldX: number;
       startWorldY: number;
       anchorStartX: number;
@@ -202,8 +215,10 @@ const GRID_STEP = 16;
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 2.5;
 const WIRE_DRAG_THRESHOLD_PX = 5;
-const PORT_SNAP_SCREEN_PX = 18;
-const PORT_HIT_RADIUS = 13;
+const PORT_SNAP_SCREEN_PX = 20;
+const PORT_HIT_RADIUS = 16;
+const PORT_BASE_RADIUS = 8;
+const PORT_HOVER_RADIUS = 9.5;
 
 function getPartPinY(idx: number): number {
   return NODE_HEADER_H + idx * NODE_PIN_ROW_H + NODE_PIN_OFFSET_Y;
@@ -381,10 +396,12 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       compileStatus,
       liveSim,
       numberFormat = 'dec',
+      layoutStorageKey,
     },
     ref
   ) {
     const svgRef = useRef<SVGSVGElement | null>(null);
+    const sceneGroupRef = useRef<SVGGElement | null>(null);
     const canvasWrapRef = useRef<HTMLDivElement | null>(null);
 
     const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -392,8 +409,12 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     const [isPanning, setIsPanning] = useState(false);
     const [isGroupDragging, setIsGroupDragging] = useState(false);
     const [snapEnabled, setSnapEnabled] = useState(true);
+    const [signalFocusEnabled, setSignalFocusEnabled] = useState(true);
     const [cursorMode, setCursorMode] = useState<'pan' | 'select'>('pan');
     const [liveSimEnabled, setLiveSimEnabled] = useState(true);
+    const [showExportMenu, setShowExportMenu] = useState(false);
+    const [hoveredPortKey, setHoveredPortKey] = useState<string | null>(null);
+    const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
 
     const [search, setSearch] = useState('');
     const [selectedItems, setSelectedItems] = useState<Set<string>>(() => new Set());
@@ -410,10 +431,12 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     const [pinWidthDraft, setPinWidthDraft] = useState('1');
     const [recentlyChangedEdges, setRecentlyChangedEdges] = useState<Set<string>>(() => new Set());
 
-    // Local Undo / Redo stacks for schematic mutations
+    // Local Undo / Redo stacks & in-memory schematic clipboard
     const [undoStack, setUndoStack] = useState<SchematicGraph[]>([]);
     const [redoStack, setRedoStack] = useState<SchematicGraph[]>([]);
     const placeStaggerRef = useRef(0);
+    const clipboardRef = useRef<{ data: SchematicClipboard; pasteCount: number } | null>(null);
+    const layoutSaveTimerRef = useRef<number | null>(null);
 
     // Refs synced with latest state so window pointer/wheel listeners never suffer stale closures
     const transformRef = useRef({ panX: 0, panY: 0, zoom: 1 });
@@ -423,6 +446,8 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     const snapEnabledRef = useRef(snapEnabled);
     const graphRef = useRef(graph);
     const customChipsRef = useRef(customChips);
+    const maxPartInstancesRef = useRef(maxPartInstances);
+    const layoutStorageKeyRef = useRef(layoutStorageKey);
     const onVisualMoveRef = useRef(onVisualMove);
     const onGraphEditRef = useRef(onGraphEdit);
     const onPositionsChangeRef = useRef(onPositionsChange);
@@ -431,9 +456,34 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     snapEnabledRef.current = snapEnabled;
     graphRef.current = graph;
     customChipsRef.current = customChips;
+    maxPartInstancesRef.current = maxPartInstances;
+    layoutStorageKeyRef.current = layoutStorageKey;
     onVisualMoveRef.current = onVisualMove;
     onGraphEditRef.current = onGraphEdit;
     onPositionsChangeRef.current = onPositionsChange;
+
+    const schedulePersistLayout = useCallback(
+      (positions: Record<string, SchematicPosition>, pinPositions: SchematicPinPositions) => {
+        const key = layoutStorageKeyRef.current;
+        if (!key) return;
+        if (layoutSaveTimerRef.current !== null) {
+          window.clearTimeout(layoutSaveTimerRef.current);
+        }
+        layoutSaveTimerRef.current = window.setTimeout(() => {
+          layoutSaveTimerRef.current = null;
+          saveStoredSchematicLayout(key, { nodes: positions, pins: pinPositions });
+        }, 200);
+      },
+      []
+    );
+
+    useEffect(() => {
+      return () => {
+        if (layoutSaveTimerRef.current !== null) {
+          window.clearTimeout(layoutSaveTimerRef.current);
+        }
+      };
+    }, []);
 
     const setSelectedItemsSync = useCallback((next: Set<string>) => {
       selectedItemsRef.current = next;
@@ -566,6 +616,33 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       return m;
     }, [allPorts]);
 
+    // Set of port keys currently attached to at least one edge or constant tie-off
+    const connectedPortKeys = useMemo(() => {
+      const set = new Set<string>();
+      for (const e of graph.edges) {
+        if (e.source.kind === 'chipIn') {
+          set.add(`chipIn:${e.source.pin}`);
+        } else if (e.source.kind === 'partPin') {
+          set.add(`partOut:${e.source.nodeId}:${e.source.pin}`);
+        }
+        if (e.target.kind === 'chipOut') {
+          set.add(`chipOut:${e.target.pin}`);
+        } else if (e.target.kind === 'partPin') {
+          set.add(`partIn:${e.target.nodeId}:${e.target.pin}`);
+        }
+      }
+      return set;
+    }, [graph.edges]);
+
+    // Active signal net key for fan-out focus highlighting & dimming unrelated wires
+    const activeFocusNetKey = useMemo(() => {
+      if (!signalFocusEnabled) return null;
+      const focusEdgeId = hoveredEdgeId ?? selectedEdgeId;
+      if (!focusEdgeId) return null;
+      const edge = graph.edges.find((e) => e.id === focusEdgeId);
+      return edge ? getEdgeSignalNetKey(edge) : null;
+    }, [signalFocusEnabled, hoveredEdgeId, selectedEdgeId, graph.edges]);
+
     const allPortsRef = useRef(allPorts);
     allPortsRef.current = allPorts;
 
@@ -587,13 +664,24 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       if (selectedEdgeId && !graph.edges.some((e) => e.id === selectedEdgeId)) {
         setSelectedEdgeId(null);
       }
+      if (hoveredEdgeId && !graph.edges.some((e) => e.id === hoveredEdgeId)) {
+        setHoveredEdgeId(null);
+      }
       if (editingWireEdgeId && !graph.edges.some((e) => e.id === editingWireEdgeId)) {
         setEditingWireEdgeId(null);
       }
       if (pendingWireRef.current && !portByKey.has(pendingWireRef.current.origin.key)) {
         setPendingWireSync(null);
       }
-    }, [graph, selectedEdgeId, editingWireEdgeId, portByKey, setPendingWireSync, setSelectedItemsSync]);
+    }, [
+      graph,
+      selectedEdgeId,
+      hoveredEdgeId,
+      editingWireEdgeId,
+      portByKey,
+      setPendingWireSync,
+      setSelectedItemsSync,
+    ]);
 
     const showToast = useCallback((msg: string) => {
       setToast(msg);
@@ -631,10 +719,11 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         outPositions: pinPosMap.out,
       };
       onPositionsChangeRef.current?.(posMap, pinPosMap);
+      schedulePersistLayout(posMap, pinPosMap);
       graphRef.current = graphWithPins;
       const hdl = schematicToHdl(graphWithPins, customChipsRef.current);
       onGraphEditRef.current(graphWithPins, hdl);
-    }, []);
+    }, [schedulePersistLayout]);
 
     const placeNode = useCallback(
       (partName: string, coords?: SchematicPosition) => {
@@ -816,7 +905,8 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
             slicePrompt ||
             liveBusPrompt ||
             editingWireEdgeId ||
-            pinModal
+            pinModal ||
+            showExportMenu
           ) {
             e.preventDefault();
             setPendingWireSync(null);
@@ -824,6 +914,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
             setLiveBusPrompt(null);
             setEditingWireEdgeId(null);
             setPinModal(null);
+            setShowExportMenu(false);
           } else if (selectedItemsRef.current.size > 0 || selectedEdgeId) {
             setSelectedItemsSync(new Set());
             setSelectedEdgeId(null);
@@ -832,6 +923,17 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         }
 
         if (isTypingElement(e.target)) return;
+
+        // Guard against active page text selection so normal text copy is never hijacked
+        const pageSelection = window.getSelection();
+        const hasPageTextSelection = Boolean(
+          pageSelection && !pageSelection.isCollapsed && pageSelection.toString().length > 0
+        );
+        const canvasIsActive = Boolean(
+          canvasWrapRef.current &&
+            (canvasWrapRef.current.contains(document.activeElement) ||
+              document.activeElement === document.body)
+        );
 
         // Ctrl/Cmd + A: select all movable items ONLY when schematic canvas has focus
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
@@ -845,6 +947,46 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
             setSelectedEdgeId(null);
             setSelectedItemsSync(all);
           }
+          return;
+        }
+
+        // Ctrl/Cmd + C: copy selected gate nodes (ignoring IN/OUT terminals) + internal edges
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+          if (hasPageTextSelection || !canvasIsActive) return;
+          const selectedNodeIds = new Set<string>();
+          for (const key of selectedItemsRef.current) {
+            if (key.startsWith('node:')) selectedNodeIds.add(key.slice(5));
+          }
+          if (selectedNodeIds.size === 0) return;
+          const clip = extractSchematicClipboard(graphRef.current, selectedNodeIds);
+          if (!clip) return;
+          e.preventDefault();
+          clipboardRef.current = { data: clip, pasteCount: 0 };
+          showToast(`Copied ${clip.nodes.length} gate${clip.nodes.length === 1 ? '' : 's'}.`);
+          return;
+        }
+
+        // Ctrl/Cmd + V: paste cloned gates with offset (+32,+32), fresh wires & quota enforcement
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+          if (hasPageTextSelection || !canvasIsActive || !clipboardRef.current) return;
+          e.preventDefault();
+          const nextPasteCount = clipboardRef.current.pasteCount + 1;
+          const offset = nextPasteCount * 32;
+          const res = pasteSchematicClipboard(graphRef.current, clipboardRef.current.data, {
+            offsetX: offset,
+            offsetY: offset,
+            snapGrid: snapEnabledRef.current ? GRID_STEP : 0,
+            maxPartInstances: maxPartInstancesRef.current,
+          });
+          if (!res.ok) {
+            showToast(res.error);
+            return;
+          }
+          clipboardRef.current.pasteCount = nextPasteCount;
+          setSelectedItemsSync(new Set(res.pastedNodeIds.map((id) => `node:${id}`)));
+          setSelectedEdgeId(null);
+          setPendingWireSync(null);
+          commitGraph(res.graph);
           return;
         }
 
@@ -874,9 +1016,12 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       liveBusPrompt,
       editingWireEdgeId,
       pinModal,
+      showExportMenu,
       handleDeleteSelection,
       handleUndo,
       handleRedo,
+      commitGraph,
+      showToast,
       onRunShortcut,
       setPendingWireSync,
       setSelectedItemsSync,
@@ -1106,6 +1251,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
           }
 
           if (!anyChanged) return;
+          active.hasMoved = true;
           emitVisualUpdate({
             ...curGraph,
             nodes: nextNodes,
@@ -1213,11 +1359,25 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       };
 
       const handlePointerUp = (e: PointerEvent) => {
-        if (interactionRef.current) {
+        const finished = interactionRef.current;
+        if (finished) {
           interactionRef.current = null;
           setIsPanning(false);
           setIsGroupDragging(false);
           setMarqueeBox(null);
+
+          if (finished.kind === 'groupDrag') {
+            if (finished.hasMoved) {
+              const curGraph = graphRef.current;
+              const posMap: Record<string, SchematicPosition> = {};
+              for (const n of curGraph.nodes) posMap[n.id] = { x: n.x, y: n.y };
+              const pinPosMap = buildResolvedPinPositions(curGraph, defaultOutXRef.current);
+              schedulePersistLayout(posMap, pinPosMap);
+            } else if (finished.wasAlreadySelected && selectedItemsRef.current.size > 1) {
+              // Single-clicking an already multi-selected item without dragging focuses ONLY that item
+              setSelectedItemsSync(new Set([finished.anchorKey]));
+            }
+          }
         }
 
         const pw = pendingWireRef.current;
@@ -1278,6 +1438,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     }, [
       clientToCanvas,
       findNearestPort,
+      schedulePersistLayout,
       setPendingWireSync,
       setSelectedItemsSync,
       snapCoord,
@@ -1325,9 +1486,10 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       }
 
       setSelectedEdgeId(null);
+      setShowExportMenu(false);
 
-      // Shift + Click toggles membership in multi-selection without immediately dragging
-      if (e.shiftKey) {
+      // Ctrl/Cmd+Click (or Shift+Click) toggles membership in multi-selection without dragging
+      if (e.ctrlKey || e.metaKey || e.shiftKey) {
         const next = new Set(selectedItemsRef.current);
         if (next.has(itemKey)) next.delete(itemKey);
         else next.add(itemKey);
@@ -1335,9 +1497,10 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         return;
       }
 
-      // If clicking an already-selected item inside a multi-selection, drag the whole group together
+      // If clicking an already-selected item inside a multi-selection, allow dragging the whole group together
+      const wasAlreadySelected = selectedItemsRef.current.has(itemKey);
       let movingSet: Set<string>;
-      if (selectedItemsRef.current.has(itemKey)) {
+      if (wasAlreadySelected) {
         movingSet = new Set(selectedItemsRef.current);
       } else {
         movingSet = new Set([itemKey]);
@@ -1368,6 +1531,8 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       interactionRef.current = {
         kind: 'groupDrag',
         anchorKey: itemKey,
+        wasAlreadySelected,
+        hasMoved: false,
         startWorldX: pt.x,
         startWorldY: pt.y,
         anchorStartX: anchorPos.x,
@@ -1552,6 +1717,13 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     };
 
     const handleAutoLayout = () => {
+      if (layoutSaveTimerRef.current !== null) {
+        window.clearTimeout(layoutSaveTimerRef.current);
+        layoutSaveTimerRef.current = null;
+      }
+      if (layoutStorageKeyRef.current) {
+        clearStoredSchematicLayout(layoutStorageKeyRef.current);
+      }
       const laid = autoLayoutSchematic(graphRef.current, customChipsRef.current);
       const posMap: Record<string, SchematicPosition> = {};
       for (const n of laid.nodes) posMap[n.id] = { x: n.x, y: n.y };
@@ -1566,9 +1738,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       updateTransform(0, 0, 1);
     };
 
-    const handleFitView = () => {
-      const rect = svgRef.current?.getBoundingClientRect();
-      if (!rect || rect.width === 0 || rect.height === 0) return;
+    const computeContentBounds = () => {
       const curGraph = graphRef.current;
       const curDefaultOutX = getDefaultOutColumnX(curGraph, customSpecs);
 
@@ -1584,28 +1754,174 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         if (y + h > maxY) maxY = y + h;
       };
 
-      const inWingPad = showLiveOverlay ? 64 : 0;
-      const outWingPad = showLiveOverlay ? 80 : 0;
+      const inWingPad = showLiveOverlay ? 72 : 12;
+      const outWingPad = showLiveOverlay ? 110 : 12;
 
       curGraph.inputs.forEach((pin, idx) => {
         const pos = resolveInPinPos(curGraph, pin.name, idx);
         const dims = getTerminalDimensions(pin);
-        includeBox(pos.x - inWingPad, pos.y, dims.width + inWingPad, dims.height);
+        includeBox(pos.x - inWingPad, pos.y, dims.width + inWingPad + 12, dims.height);
       });
       curGraph.outputs.forEach((pin, idx) => {
         const pos = resolveOutPinPos(curGraph, pin.name, idx, curDefaultOutX);
         const dims = getTerminalDimensions(pin);
-        includeBox(pos.x, pos.y, dims.width + outWingPad, dims.height);
+        includeBox(pos.x - 12, pos.y, dims.width + outWingPad + 12, dims.height);
       });
       for (const n of curGraph.nodes) {
         const dims = getNodeDimensions(resolveSchematicChipSpec(n.partName, customSpecs));
-        includeBox(n.x, n.y, dims.width, dims.height);
+        includeBox(n.x - 12, n.y, dims.width + 24, dims.height);
+      }
+      for (const edge of curGraph.edges) {
+        if (edge.source.kind === 'const') continue;
+        const p1 = getPinPortPos(edge.source, curGraph, curDefaultOutX, customSpecs);
+        const p2 = getPinPortPos(edge.target, curGraph, curDefaultOutX, customSpecs);
+        if (!p1 || !p2) continue;
+        const { midX, midY } = buildWirePath(p1.x, p1.y, p2.x, p2.y);
+        includeBox(midX - 48, midY - 14, 96, 28);
       }
 
       if (!Number.isFinite(minX)) {
-        updateTransform(0, 0, 1);
+        return { minX: 0, minY: 0, maxX: 480, maxY: 260 };
+      }
+      return { minX, minY, maxX, maxY };
+    };
+
+    const buildStandaloneExportSvg = (): { svg: string; width: number; height: number } | null => {
+      const sceneEl = sceneGroupRef.current;
+      if (!sceneEl) return null;
+
+      const { minX, minY, maxX, maxY } = computeContentBounds();
+      const pad = 40;
+      const headerBand = 28;
+      const vbX = Math.floor(minX - pad);
+      const vbY = Math.floor(minY - pad - headerBand);
+      const vbW = Math.max(240, Math.ceil(maxX - minX + pad * 2));
+      const vbH = Math.max(160, Math.ceil(maxY - minY + pad * 2 + headerBand));
+
+      const cloned = sceneEl.cloneNode(true) as SVGGElement;
+      cloned.removeAttribute('transform');
+      cloned.querySelectorAll('[data-export-ignore="1"]').forEach((el) => el.remove());
+      // Ensure exported wires are crisp and never stuck dimmed by transient hover focus
+      cloned.querySelectorAll('[data-wire-group="1"]').forEach((el) => {
+        el.removeAttribute('opacity');
+        el.removeAttribute('style');
+      });
+
+      const serializer = new XMLSerializer();
+      const sceneMarkup = serializer.serializeToString(cloned);
+      const safeTitle = graphRef.current.chipName
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+
+      const svg = [
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${vbW}" height="${vbH}" viewBox="${vbX} ${vbY} ${vbW} ${vbH}">`,
+        `<defs>`,
+        `<pattern id="export-grid-16" width="16" height="16" patternUnits="userSpaceOnUse">`,
+        `<circle cx="0.75" cy="0.75" r="0.9" fill="#1e293b"/>`,
+        `</pattern>`,
+        `<filter id="hacklab-wire-glow" x="-20%" y="-20%" width="140%" height="140%">`,
+        `<feGaussianBlur stdDeviation="2.2" result="blur"/>`,
+        `<feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>`,
+        `</filter>`,
+        `</defs>`,
+        `<rect x="${vbX}" y="${vbY}" width="${vbW}" height="${vbH}" fill="#0f172a"/>`,
+        `<rect x="${vbX}" y="${vbY}" width="${vbW}" height="${vbH}" fill="url(#export-grid-16)"/>`,
+        `<text x="${vbX + 18}" y="${vbY + 24}" fill="#94a3b8" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">CHIP ${safeTitle}</text>`,
+        sceneMarkup,
+        `</svg>`,
+      ].join('');
+
+      return { svg, width: vbW, height: vbH };
+    };
+
+    const getExportBaseFilename = () => {
+      const clean = (graphRef.current.chipName || 'chip').replace(/[^A-Za-z0-9_-]/g, '_');
+      return `${clean}-schematic`;
+    };
+
+    const handleExportSvg = () => {
+      setShowExportMenu(false);
+      const built = buildStandaloneExportSvg();
+      if (!built) {
+        showToast('Could not export schematic SVG.');
         return;
       }
+      const blob = new Blob([built.svg], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${getExportBaseFilename()}.svg`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast(`Exported ${getExportBaseFilename()}.svg`);
+    };
+
+    const handleExportPng = () => {
+      setShowExportMenu(false);
+      const built = buildStandaloneExportSvg();
+      if (!built) {
+        showToast('Could not export schematic PNG.');
+        return;
+      }
+      const scale = 2;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.min(8192, built.width * scale);
+      canvas.height = Math.min(8192, built.height * scale);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        showToast('Canvas 2D context unavailable for PNG export.');
+        return;
+      }
+
+      const img = new Image();
+      const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(built.svg)}`;
+      img.onload = () => {
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const filename = `${getExportBaseFilename()}.png`;
+        const triggerDataUrl = () => {
+          const a = document.createElement('a');
+          a.href = canvas.toDataURL('image/png');
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          showToast(`Exported ${filename}`);
+        };
+        if (canvas.toBlob) {
+          canvas.toBlob((blob) => {
+            if (!blob) {
+              triggerDataUrl();
+              return;
+            }
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+            showToast(`Exported ${filename}`);
+          }, 'image/png');
+        } else {
+          triggerDataUrl();
+        }
+      };
+      img.onerror = () => {
+        showToast('Failed to rasterize SVG to PNG.');
+      };
+      img.src = dataUrl;
+    };
+
+    const handleFitView = () => {
+      const rect = svgRef.current?.getBoundingClientRect();
+      if (!rect || rect.width === 0 || rect.height === 0) return;
+      const { minX, minY, maxX, maxY } = computeContentBounds();
 
       const margin = 36;
       const contentW = Math.max(120, maxX - minX + margin * 2);
@@ -1790,73 +2106,121 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       placeNode(partName, { x: pt.x - 75, y: pt.y - 30 });
     };
 
-    const hitRadiusWorld = Math.min(28, Math.max(PORT_HIT_RADIUS, PORT_HIT_RADIUS / zoom));
+    const hitRadiusWorld = Math.min(34, Math.max(PORT_HIT_RADIUS, PORT_HIT_RADIUS / zoom));
     const renderPortTarget = (
       port: PortDescriptor,
       localCx: number,
       localCy: number,
-      dotFill: string,
-      baseRadius = 5.5
+      dotColor: string
     ) => {
       const isOrigin = pendingWire?.origin.key === port.key;
-      const isHovered = pendingWire?.hoveredTarget?.key === port.key;
+      const isSnapTarget = pendingWire?.hoveredTarget?.key === port.key;
+      const isHovered = isSnapTarget || hoveredPortKey === port.key;
       const isCandidate = Boolean(
         pendingWire &&
           pendingWire.origin.key !== port.key &&
           isPortCompatible(pendingWire.origin, port)
       );
+      const isConnected = connectedPortKeys.has(port.key);
+      const radius = isHovered ? PORT_HOVER_RADIUS : PORT_BASE_RADIUS;
+      const activeColor = isSnapTarget ? '#34d399' : dotColor;
 
       return (
         <g>
+          {/* Crisp outer glow ring on hover or while snap-targeted during wiring */}
           {isHovered && (
             <circle
+              data-export-ignore="1"
               cx={localCx}
               cy={localCy}
-              r={11.5}
-              fill="rgba(52, 211, 153, 0.28)"
-              stroke="#34d399"
+              r={radius + 4.5}
+              fill={isSnapTarget ? 'rgba(52, 211, 153, 0.26)' : 'rgba(56, 189, 248, 0.18)'}
+              stroke={isSnapTarget ? '#34d399' : activeColor}
               strokeWidth={2}
               pointerEvents="none"
             />
           )}
           {isCandidate && !isHovered && (
             <circle
+              data-export-ignore="1"
               cx={localCx}
               cy={localCy}
-              r={9.5}
+              r={PORT_BASE_RADIUS + 4}
               fill="rgba(52, 211, 153, 0.1)"
-              stroke="rgba(52, 211, 153, 0.65)"
-              strokeWidth={1.25}
-              strokeDasharray="2.5 2"
+              stroke="rgba(52, 211, 153, 0.7)"
+              strokeWidth={1.4}
+              strokeDasharray="3 2"
               pointerEvents="none"
             />
           )}
           {isOrigin && (
             <circle
+              data-export-ignore="1"
               cx={localCx}
               cy={localCy}
-              r={9.5}
+              r={PORT_BASE_RADIUS + 4}
               fill="rgba(56, 189, 248, 0.22)"
               stroke="#38bdf8"
-              strokeWidth={1.75}
+              strokeWidth={1.8}
               pointerEvents="none"
             />
           )}
+          {isConnected ? (
+            <>
+              {/* Connected port: solidly filled colored circle with dark contrast ring */}
+              <circle
+                cx={localCx}
+                cy={localCy}
+                r={radius}
+                fill={activeColor}
+                stroke="#020617"
+                strokeWidth={2}
+                pointerEvents="none"
+              />
+              <circle
+                cx={localCx}
+                cy={localCy}
+                r={2.8}
+                fill="#020617"
+                fillOpacity={0.35}
+                pointerEvents="none"
+              />
+            </>
+          ) : (
+            <>
+              {/* Unconnected port: darker hollow center with crisp colored ring */}
+              <circle
+                cx={localCx}
+                cy={localCy}
+                r={radius + 1.4}
+                fill="none"
+                stroke="#020617"
+                strokeWidth={1.6}
+                pointerEvents="none"
+              />
+              <circle
+                cx={localCx}
+                cy={localCy}
+                r={radius}
+                fill="#091122"
+                stroke={activeColor}
+                strokeWidth={2.2}
+                pointerEvents="none"
+              />
+            </>
+          )}
+          {/* Generous transparent zoom-compensated hit target */}
           <circle
-            cx={localCx}
-            cy={localCy}
-            r={isHovered ? baseRadius + 1.5 : baseRadius}
-            fill={isHovered ? '#34d399' : dotFill}
-            stroke="#020617"
-            strokeWidth={2}
-            pointerEvents="none"
-          />
-          <circle
+            data-export-ignore="1"
             cx={localCx}
             cy={localCy}
             r={hitRadiusWorld}
             fill="transparent"
             className="cursor-crosshair"
+            onPointerEnter={() => setHoveredPortKey(port.key)}
+            onPointerLeave={() =>
+              setHoveredPortKey((prev) => (prev === port.key ? null : prev))
+            }
             onPointerDown={(e) => handlePortPointerDown(e, port)}
           />
         </g>
@@ -1975,6 +2339,20 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
               <Magnet className="h-3 w-3" /> Snap
             </button>
 
+            {/* Signal Path / Fan-Out Focus Toggle */}
+            <button
+              type="button"
+              onClick={() => setSignalFocusEnabled((v) => !v)}
+              title="Highlight full signal net on wire hover/selection and dim unrelated wires"
+              className={`inline-flex items-center gap-1 rounded border px-2 py-1 font-medium transition ${
+                signalFocusEnabled
+                  ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                  : 'border-slate-700 bg-slate-800 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Focus className="h-3 w-3" /> Focus
+            </button>
+
             <button
               type="button"
               disabled={undoStack.length === 0}
@@ -2028,6 +2406,45 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
             >
               <Maximize2 className="h-3.5 w-3.5" />
             </button>
+
+            {/* Export SVG / PNG Dropdown */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowExportMenu((v) => !v)}
+                title="Export schematic as SVG or PNG"
+                className={`inline-flex items-center gap-1 rounded border px-2 py-1 font-medium transition ${
+                  showExportMenu
+                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                    : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
+                }`}
+              >
+                <Download className="h-3 w-3 text-emerald-400" /> Export
+              </button>
+              {showExportMenu && (
+                <div
+                  onPointerDown={(e) => e.stopPropagation()}
+                  className="absolute top-full left-0 z-40 mt-1 w-40 rounded-lg border border-slate-700 bg-slate-900 p-1 text-[11px] shadow-2xl"
+                >
+                  <button
+                    type="button"
+                    onClick={handleExportSvg}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
+                  >
+                    <Download className="h-3.5 w-3.5 text-emerald-400" />
+                    Export SVG (.svg)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportPng}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5 text-sky-400" />
+                    Export PNG (2×)
+                  </button>
+                </div>
+              )}
+            </div>
             {deletableCount > 0 && (
               <button
                 type="button"
@@ -2179,6 +2596,23 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                 >
                   <RotateCcw className="h-3 w-3" />
                 </button>
+                {liveSim.enableJumpToFail && (
+                  <button
+                    type="button"
+                    disabled={!liveSim.compiled}
+                    onClick={() => {
+                      setLiveSimEnabled(true);
+                      const res = liveSim.jumpToFirstFail();
+                      if (res && !res.foundFail) {
+                        showToast(`All ${res.totalSteps} step${res.totalSteps === 1 ? '' : 's'} passed.`);
+                      }
+                    }}
+                    title="Reset and jump straight to the first failing test step"
+                    className="inline-flex items-center gap-1 rounded border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 font-medium text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+                  >
+                    <SkipForward className="h-3 w-3" /> Jump to Fail
+                  </button>
+                )}
 
                 {liveSim.currentStepIndex >= 0 && liveSim.lastStepStatus !== 'idle' && (
                   <span
@@ -2370,6 +2804,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                 setLiveBusPrompt(null);
                 setEditingWireEdgeId(null);
                 setPinModal(null);
+                setShowExportMenu(false);
 
                 e.preventDefault();
 
@@ -2434,8 +2869,8 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
               </defs>
               <rect width="100%" height="100%" fill="url(#hacklab-grid-16)" data-bg="1" />
 
-              <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
-                {/* Wires (Bezier Edges with Live Probing & Propagation Flash) */}
+              <g ref={sceneGroupRef} transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
+                {/* Wires (Bezier Edges with Live Probing, Fan-Out Focus & Propagation Flash) */}
                 {graph.edges.map((edge) => {
                   if (edge.source.kind === 'const') return null;
                   const p1 = getPinPortPos(edge.source, graph, defaultOutX, customSpecs);
@@ -2447,6 +2882,11 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                   const src = edge.source;
                   const liveSig = showLiveOverlay ? edgeSignals[edge.id] : undefined;
                   const isRecentlyChanged = showLiveOverlay && recentlyChangedEdges.has(edge.id);
+
+                  const edgeNetKey = getEdgeSignalNetKey(edge);
+                  const isNetHighlighted =
+                    activeFocusNetKey !== null && edgeNetKey === activeFocusNetKey;
+                  const isNetDimmed = activeFocusNetKey !== null && !isNetHighlighted;
 
                   const isBus = (() => {
                     if (liveSig) return liveSig.width > 1;
@@ -2476,6 +2916,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                   if (isSelected) {
                     stroke = '#f43f5e';
                     strokeWidth = 3.5;
+                    useGlow = true;
                   } else if (liveSig) {
                     if (liveSig.width === 1) {
                       stroke = liveSig.isHigh ? '#10b981' : '#475569';
@@ -2493,6 +2934,14 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         ? '#34d399'
                         : '#38bdf8';
                     strokeWidth = isBus ? 3 : 2;
+                  }
+
+                  if (isNetHighlighted) {
+                    strokeWidth = Math.max(strokeWidth + 1.1, 3.4);
+                    useGlow = true;
+                    if (liveSig && !liveSig.isHigh && !isSelected) {
+                      stroke = '#94a3b8';
+                    }
                   }
 
                   const wireName = edgeWireNames[edge.id];
@@ -2519,12 +2968,23 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                   }
 
                   return (
-                    <g key={edge.id} className="cursor-pointer">
+                    <g
+                      key={edge.id}
+                      data-wire-group="1"
+                      opacity={isNetDimmed ? 0.25 : 1}
+                      style={{ transition: 'opacity 140ms ease' }}
+                      className="cursor-pointer"
+                    >
                       <path
+                        data-export-ignore="1"
                         d={d}
                         fill="none"
                         stroke="transparent"
                         strokeWidth={14}
+                        onPointerEnter={() => setHoveredEdgeId(edge.id)}
+                        onPointerLeave={() =>
+                          setHoveredEdgeId((prev) => (prev === edge.id ? null : prev))
+                        }
                         onPointerDown={(e) => {
                           e.stopPropagation();
                           canvasWrapRef.current?.focus();
@@ -2534,6 +2994,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                           setLiveBusPrompt(null);
                           setEditingWireEdgeId(null);
                           setPinModal(null);
+                          setShowExportMenu(false);
                           setSelectedEdgeId(edge.id);
                           setSelectedItemsSync(new Set());
                         }}
@@ -2541,6 +3002,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                       {/* Brief signal propagation flash halo */}
                       {isRecentlyChanged && (
                         <path
+                          data-export-ignore="1"
                           d={d}
                           fill="none"
                           stroke={liveSig?.isHigh ? '#34d399' : '#fbbf24'}
@@ -2562,6 +3024,10 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                       {pillText && (
                         <g
                           transform={`translate(${midX}, ${midY})`}
+                          onPointerEnter={() => setHoveredEdgeId(edge.id)}
+                          onPointerLeave={() =>
+                            setHoveredEdgeId((prev) => (prev === edge.id ? null : prev))
+                          }
                           onPointerDown={(e) => {
                             e.stopPropagation();
                             canvasWrapRef.current?.focus();
@@ -2570,6 +3036,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                             setSlicePrompt(null);
                             setLiveBusPrompt(null);
                             setPinModal(null);
+                            setShowExportMenu(false);
                             setSelectedEdgeId(edge.id);
                             setSelectedItemsSync(new Set());
                           }}
@@ -2805,13 +3272,12 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                               : '#475569'
                             : pin.width > 1
                               ? '#f59e0b'
-                              : '#38bdf8',
-                          6
+                              : '#38bdf8'
                         )}
                       {editableHeader && (
-                        <g onPointerDown={(e) => e.stopPropagation()}>
+                        <g data-export-ignore="1" onPointerDown={(e) => e.stopPropagation()}>
                           <rect
-                            x={dims.width - 42}
+                            x={dims.width - 46}
                             y={6}
                             width={15}
                             height={16}
@@ -2824,7 +3290,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                             }}
                           />
                           <text
-                            x={dims.width - 34.5}
+                            x={dims.width - 38.5}
                             y={17}
                             textAnchor="middle"
                             fill="#94a3b8"
@@ -2834,7 +3300,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                             ✎
                           </text>
                           <rect
-                            x={dims.width - 25}
+                            x={dims.width - 29}
                             y={6}
                             width={14}
                             height={16}
@@ -2847,7 +3313,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                             }}
                           />
                           <text
-                            x={dims.width - 18}
+                            x={dims.width - 22}
                             y={17.5}
                             textAnchor="middle"
                             fill="#94a3b8"
@@ -2923,7 +3389,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         strokeWidth={isOrigin || isHovered || isItemSelected || Boolean(check) ? 2.2 : 1.4}
                       />
                       <text
-                        x={14}
+                        x={16}
                         y={18}
                         fill="#f1f5f9"
                         fontSize={11}
@@ -2976,11 +3442,10 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                               : '#475569'
                             : pin.width > 1
                               ? '#f59e0b'
-                              : '#34d399',
-                          6
+                              : '#34d399'
                         )}
                       {editableHeader && (
-                        <g onPointerDown={(e) => e.stopPropagation()}>
+                        <g data-export-ignore="1" onPointerDown={(e) => e.stopPropagation()}>
                           <rect
                             x={dims.width - 74}
                             y={6}
@@ -3160,19 +3625,19 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         const labelText = `${pin.name}${pin.width > 1 ? `[${pin.width}]` : ''}`;
                         const outPinAtRow = spec?.outputs[idx];
                         const outLabelW = outPinAtRow
-                          ? (outPinAtRow.name.length + (outPinAtRow.width > 1 ? 4 : 0)) * 6.5 + 16
-                          : 12;
+                          ? (outPinAtRow.name.length + (outPinAtRow.width > 1 ? 4 : 0)) * 6.5 + 20
+                          : 16;
                         const tieOffX = Math.max(
-                          46,
+                          50,
                           Math.min(
-                            dims.width - outLabelW - 30,
-                            Math.round(12 + labelText.length * 6.4 + 4)
+                            dims.width - outLabelW - 32,
+                            Math.round(16 + labelText.length * 6.4 + 4)
                           )
                         );
                         return (
                           <g key={`in-${pin.name}`}>
                             <text
-                              x={10}
+                              x={14}
                               y={py + 4}
                               fill={constVal ? '#fde68a' : '#cbd5e1'}
                               fontSize={10.5}
@@ -3239,8 +3704,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                                 port,
                                 0,
                                 py,
-                                constVal ? '#fbbf24' : pin.width > 1 ? '#f59e0b' : '#38bdf8',
-                                5.5
+                                constVal ? '#fbbf24' : pin.width > 1 ? '#f59e0b' : '#38bdf8'
                               )}
                           </g>
                         );
@@ -3256,7 +3720,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         return (
                           <g key={`out-${pin.name}`}>
                             <text
-                              x={dims.width - 10}
+                              x={dims.width - 14}
                               y={py + 4}
                               textAnchor="end"
                               fill="#a7f3d0"
@@ -3280,8 +3744,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                                     : '#475569'
                                   : pin.width > 1
                                     ? '#f59e0b'
-                                    : '#34d399',
-                                5.5
+                                    : '#34d399'
                               )}
                           </g>
                         );
@@ -3293,6 +3756,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                 {/* Translucent Marquee Box Selection Overlay */}
                 {marqueeBox && (
                   <rect
+                    data-export-ignore="1"
                     x={Math.min(marqueeBox.x1, marqueeBox.x2)}
                     y={Math.min(marqueeBox.y1, marqueeBox.y2)}
                     width={Math.abs(marqueeBox.x2 - marqueeBox.x1)}
@@ -3307,7 +3771,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
                 {/* Active Pending Wire Preview */}
                 {pendingWire && previewWirePath && (
-                  <g pointerEvents="none">
+                  <g data-export-ignore="1" pointerEvents="none">
                     <path
                       d={previewWirePath}
                       fill="none"
@@ -3329,7 +3793,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
             {/* Helpful Canvas Hint Bar */}
             <div className="pointer-events-none absolute right-2 bottom-2 rounded bg-slate-900/85 px-2.5 py-1 text-[10px] text-slate-400">
-              Drag/click ports to wire · Shift+Click or Shift+Drag to multi-select · Click IN pills to toggle · Scroll to zoom
+              Drag/click ports to wire · Ctrl/Shift+Click to multi-select · Ctrl+C/V to copy-paste · Hover wire to trace net · Scroll to zoom
             </div>
 
             {/* Inline Toast */}

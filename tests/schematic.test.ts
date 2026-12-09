@@ -1,14 +1,19 @@
 import { describe, expect, it } from 'vitest';
+import { runLiveSimToFirstFail } from '../src/core/hdl/liveStep';
 import { VANILLA_HDL_SAMPLE_CODE } from '../src/core/hdl/samples';
 import {
   autoLayoutSchematic,
   evaluateSchematicEdgeSignals,
   extractGraphPinPositions,
+  extractSchematicClipboard,
+  getEdgeSignalNetKey,
   hdlToSchematic,
+  pasteSchematicClipboard,
   SchematicGraph,
   schematicToHdl,
 } from '../src/core/hdl/schematic';
 import { compileHDL } from '../src/core/hdl/simulator';
+import { HdlTestStep } from '../src/core/hdl/types';
 
 describe('Bidirectional HDL <-> Schematic Compiler', () => {
   it('auto-names internal wires cleanly and supports fan-out, bus slices, and true/false constants', () => {
@@ -385,5 +390,116 @@ describe('Bidirectional HDL <-> Schematic Compiler', () => {
     expect(tockSnap.timeLabel).toBe('1');
     const tockSigs = evaluateSchematicEdgeSignals(delayParsed.graph, tockSnap);
     expect(tockSigs[outEdge.id]).toEqual({ value: 1, width: 1, isHigh: true });
+  });
+
+  it('copies & pastes selected gate sub-circuits with fresh collision-free wires and enforces maxPartInstances quotas', () => {
+    const src = `
+      CHIP SubcircuitProbe {
+        IN a, b, sel;
+        OUT out1, out2;
+        PARTS:
+        Nand(a=a, b=b, out=mid, out=out1);
+        Mux(a=mid, b=false, sel=sel, out=out2);
+      }
+    `;
+    const parsed = hdlToSchematic(src);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const nandNode = parsed.graph.nodes.find((n) => n.partName === 'Nand')!;
+    const muxNode = parsed.graph.nodes.find((n) => n.partName === 'Mux')!;
+
+    // Signal net focus groups fan-out edges from the same gate output together
+    const nandOutEdges = parsed.graph.edges.filter(
+      (e) => e.source.kind === 'partPin' && e.source.nodeId === nandNode.id
+    );
+    expect(nandOutEdges).toHaveLength(2);
+    expect(getEdgeSignalNetKey(nandOutEdges[0])).toBe(getEdgeSignalNetKey(nandOutEdges[1]));
+    const chipInEdge = parsed.graph.edges.find((e) => e.source.kind === 'chipIn')!;
+    expect(getEdgeSignalNetKey(chipInEdge)).not.toBe(getEdgeSignalNetKey(nandOutEdges[0]));
+
+    // Copy both gates -> keeps internal Nand->Mux edge only, excludes chipIn / chipOut / const edges
+    const clip = extractSchematicClipboard(
+      parsed.graph,
+      new Set([nandNode.id, muxNode.id])
+    );
+    expect(clip).not.toBeNull();
+    expect(clip!.nodes).toHaveLength(2);
+    expect(clip!.edges).toHaveLength(1);
+    expect(clip!.edges[0].source).toMatchObject({ kind: 'partPin', nodeId: nandNode.id });
+    expect(clip!.edges[0].target).toMatchObject({ kind: 'partPin', nodeId: muxNode.id });
+
+    // Quota guardrail blocks pasting when maxPartInstances would be exceeded
+    const blocked = pasteSchematicClipboard(parsed.graph, clip!, {
+      offsetX: 32,
+      offsetY: 32,
+      snapGrid: 16,
+      maxPartInstances: { Nand: 1 },
+    });
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) {
+      expect(blocked.blockedPart).toBe('Nand');
+      expect(blocked.remaining).toBe(0);
+      expect(blocked.requested).toBe(1);
+    }
+
+    // Valid paste clones both gates offset by (+32, +32) snapped to 16px grid with fresh wire names
+    const pasted = pasteSchematicClipboard(parsed.graph, clip!, {
+      offsetX: 32,
+      offsetY: 32,
+      snapGrid: 16,
+      maxPartInstances: { Nand: 2, Mux: 2 },
+    });
+    expect(pasted.ok).toBe(true);
+    if (!pasted.ok) return;
+
+    expect(pasted.pastedNodeIds).toHaveLength(2);
+    expect(pasted.graph.nodes).toHaveLength(4);
+    const clonedNand = pasted.graph.nodes.find((n) => n.id === pasted.pastedNodeIds[0])!;
+    expect(clonedNand.x % 16).toBe(0);
+    expect(clonedNand.y % 16).toBe(0);
+    expect(clonedNand.x).toBe(Math.round((nandNode.x + 32) / 16) * 16);
+    expect(clonedNand.y).toBe(Math.round((nandNode.y + 32) / 16) * 16);
+
+    // Generated HDL must compile cleanly with zero duplicate internal wire driver collisions
+    const pastedHdl = schematicToHdl(pasted.graph);
+    const recompiled = compileHDL(pastedHdl);
+    expect(recompiled.ok).toBe(true);
+  });
+
+  it('runs Jump to First Fail cleanly: stops at the first failing step or reports all passed', () => {
+    const sim = compileHDL(VANILLA_HDL_SAMPLE_CODE).simulator!;
+
+    const passingSteps: HdlTestStep[] = [
+      { label: 'Row 0', action: 'eval', set: { a: 0, b: 0 }, expect: { out: 1 } },
+      { label: 'Row 1', action: 'eval', set: { a: 0, b: 1 }, expect: { out: 1 } },
+      { label: 'Row 2', action: 'eval', set: { a: 1, b: 0 }, expect: { out: 1 } },
+      { label: 'Row 3', action: 'eval', set: { a: 1, b: 1 }, expect: { out: 0 } },
+    ];
+
+    const allOk = runLiveSimToFirstFail(sim, passingSteps);
+    expect(allOk.foundFail).toBe(false);
+    expect(allOk.pass).toBe(true);
+    expect(allOk.stepIndex).toBe(3);
+    expect(allOk.stepLabel).toBe('All 4 steps passed');
+    expect(allOk.checks.out?.pass).toBe(true);
+
+    // Introduce an intentional expectation mismatch on Step 2 (index 2)
+    const stepsWithFail: HdlTestStep[] = [
+      passingSteps[0],
+      passingSteps[1],
+      { label: 'Mismatch Step', action: 'eval', set: { a: 1, b: 0 }, expect: { out: 0 } },
+      passingSteps[3],
+    ];
+
+    const failRes = runLiveSimToFirstFail(sim, stepsWithFail);
+    expect(failRes.foundFail).toBe(true);
+    expect(failRes.pass).toBe(false);
+    expect(failRes.stepIndex).toBe(2);
+    expect(failRes.stepLabel).toBe('Mismatch Step');
+    expect(failRes.checks.out).toEqual({ expected: 0, actual: 1, pass: false });
+    expect(failRes.snapshot.inputs.a.value).toBe(1);
+    expect(failRes.snapshot.inputs.b.value).toBe(0);
+    expect(failRes.snapshot.outputs.out.value).toBe(1);
   });
 });

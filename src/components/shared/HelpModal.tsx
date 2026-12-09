@@ -121,7 +121,10 @@ export function HelpModal({
                     <strong>Navigation &amp; Layout:</strong> Scroll mouse wheel to zoom toward the cursor, drag empty canvas to pan, and drag gates or individual <code className="font-mono-code">IN</code>/<code className="font-mono-code">OUT</code> terminals freely.
                   </li>
                   <li>
-                    <strong>Editing &amp; Precision:</strong> Double-click an internal wire label to rename it, use <kbd className="rounded border border-slate-700 bg-slate-800 px-1 py-0.5 text-[10px]">Shift</kbd>+Click or marquee drag for multi-select, toggle <strong>Grid Snap</strong> for aligned placement, and inspect live signal values directly on wires in <strong>Live Sim</strong> mode.
+                    <strong>Editing &amp; Precision:</strong> Use <kbd className="rounded border border-slate-700 bg-slate-800 px-1 py-0.5 text-[10px]">Ctrl</kbd>/<kbd className="rounded border border-slate-700 bg-slate-800 px-1 py-0.5 text-[10px]">Shift</kbd>+Click or marquee drag for multi-select, <kbd className="rounded border border-slate-700 bg-slate-800 px-1 py-0.5 text-[10px]">Ctrl+C</kbd>/<kbd className="rounded border border-slate-700 bg-slate-800 px-1 py-0.5 text-[10px]">Ctrl+V</kbd> to duplicate gate sub-circuits, double-click internal wire labels to rename, and toggle <strong>Snap</strong> (16px grid) or <strong>Focus</strong> (hover/select a wire to trace its full fan-out net). Custom layouts persist automatically in your browser.
+                  </li>
+                  <li>
+                    <strong>Live Sim &amp; Export:</strong> Inspect live wire values, click <code className="font-mono-code">IN</code> value pills to toggle inputs, step through tests or click <strong>Jump to Fail</strong> (toggleable in Settings), and export diagrams as <strong>SVG</strong> or 2× <strong>PNG</strong>.
                   </li>
                 </ul>
               </section>
@@ -331,8 +334,8 @@ set a 1, set b 1, eval, output;`}
 0;JMP`}
                     </pre>
                     <p className="mt-2 text-[11px] text-slate-400">
-                      <strong>Autocomplete:</strong> Type <code className="font-mono-code">@</code>, <code className="font-mono-code">=</code>, or <code className="font-mono-code">;</code> — or press{' '}
-                      <kbd className="rounded border border-slate-700 bg-slate-800 px-1 py-0.5 text-[10px]">Ctrl+Space</kbd> — for context-aware symbols, file labels, <code className="font-mono-code">RAM 16+</code> variables, and mnemonics.
+                      <strong>Autocomplete:</strong> Type <code className="font-mono-code">@</code> (for file <code className="font-mono-code">(LABEL)</code>s &amp; <code className="font-mono-code">RAM 16+</code> variables) or <code className="font-mono-code">;</code> (for jump mnemonics) — or press{' '}
+                      <kbd className="rounded border border-slate-700 bg-slate-800 px-1 py-0.5 text-[10px]">Ctrl+Space</kbd>. Toggleable in <strong>Settings</strong>.
                     </p>
                   </div>
                 </div>
@@ -348,6 +351,9 @@ set a 1, set b 1, eval, output;`}
                   </li>
                   <li>
                     <strong>Variable Watch (<code className="font-mono-code">16(var)</code>):</strong> Allocated variables starting at RAM 16 appear as inline-editable watch pills (and <code className="font-mono-code">addr(name)</code> rows in RAM) that highlight whenever written.
+                  </li>
+                  <li>
+                    <strong>Step Back &amp; 16-Bit Binary View:</strong> Use <strong>Step Back</strong> (500-cycle undo buffer) to rewind execution; inspect grouped 16-bit binary directly on <code className="font-mono-code">A</code>/<code className="font-mono-code">D</code>/<code className="font-mono-code">M</code> cards and on hover over RAM rows or variable pills.
                   </li>
                   <li>
                     <strong>Live Step Trace &amp; Test Loader:</strong> Watch the last executed instruction, next instruction, and changed registers step-by-step, or use <strong>Load Test</strong> to seed any test case&apos;s RAM/phases straight into the live CPU.

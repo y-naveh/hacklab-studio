@@ -5,6 +5,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  SkipForward,
   StepForward,
   Zap,
 } from 'lucide-react';
@@ -106,6 +107,16 @@ export function HdlSandboxPanel({
               >
                 <RotateCcw className="h-3 w-3" /> Reset
               </button>
+              {liveSim.enableJumpToFail && (
+                <button
+                  type="button"
+                  onClick={liveSim.jumpToFirstFail}
+                  title="Reset and step directly to the first failing test step"
+                  className="inline-flex items-center gap-1 rounded border border-rose-500/45 bg-rose-500/15 px-2.5 py-1 font-medium text-rose-200 hover:bg-rose-500/25"
+                >
+                  <SkipForward className="h-3 w-3" /> Jump to Fail
+                </button>
+              )}
             </div>
 
             {liveSim.currentStepIndex >= 0 && liveSim.lastStepStatus !== 'idle' && (
@@ -142,15 +153,17 @@ export function HdlSandboxPanel({
                 {liveSim.playSpeedMs}ms/step
               </span>
             </div>
-            <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
-              <input
-                type="checkbox"
-                checked={liveSim.pauseOnFail}
-                onChange={(e) => liveSim.setPauseOnFail(e.target.checked)}
-                className="accent-rose-500"
-              />
-              Pause on fail
-            </label>
+            {liveSim.enableJumpToFail && (
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={liveSim.pauseOnFail}
+                  onChange={(e) => liveSim.setPauseOnFail(e.target.checked)}
+                  className="accent-rose-500"
+                />
+                Pause on fail
+              </label>
+            )}
           </div>
         </div>
       )}

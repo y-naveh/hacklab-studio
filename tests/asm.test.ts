@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { assemble, COMP_TABLE, DEST_TABLE, JUMP_TABLE } from '../src/core/asm/assembler';
 import { getAsmCompletions } from '../src/core/asm/asmAutocomplete';
-import { HackCPU } from '../src/core/asm/cpu';
+import { CPU_HISTORY_CAPACITY, HackCPU, SCREEN_BASE, SCREEN_WORDS } from '../src/core/asm/cpu';
+import { toBin16Grouped } from '../src/components/asm/AsmDebuggerPanel';
 import { runTestSuite, runTestSuiteAsync } from '../src/core/asm/runner';
 import {
   VANILLA_ASM_SAMPLE_CMP,
@@ -369,10 +370,12 @@ describe('ASM Standard .tst + .cmp Runner', () => {
 });
 
 describe('ASM Context-Aware Autocomplete', () => {
-  it('suggests declared labels, RAM 16+ file variables, and predefined symbols after @', () => {
+  it('suggests ONLY user-declared labels and RAM 16+ file variables after @ (no predefined symbols)', () => {
     const doc = [
+      '@R0',
+      'D=M',
       '@counter',
-      'M=0',
+      'M=D',
       '@ptr',
       'M=0',
       '(LOOP)',
@@ -385,26 +388,24 @@ describe('ASM Context-Aware Autocomplete', () => {
     const res = getAsmCompletions({ docText: doc, cursorOffset });
 
     expect(res.from).toBe(cursorOffset);
-    const byLabel = new Map(res.items.map((item) => [item.label, item]));
+    expect(res.items.map((item) => item.label).sort()).toEqual(['END', 'LOOP', 'counter', 'ptr']);
 
-    // Declared labels
+    const byLabel = new Map(res.items.map((item) => [item.label, item]));
     expect(byLabel.get('LOOP')?.detail).toBe('label');
     expect(byLabel.get('END')?.detail).toBe('label');
-
-    // File variables sequentially allocated starting at RAM 16
     expect(byLabel.get('counter')?.detail).toBe('var · RAM 16');
     expect(byLabel.get('ptr')?.detail).toBe('var · RAM 17');
 
-    // Predefined symbols
-    expect(byLabel.get('R0')?.detail).toBe('RAM 0');
-    expect(byLabel.get('R15')?.detail).toBe('RAM 15');
-    expect(byLabel.get('SP')?.detail).toBe('RAM 0');
-    expect(byLabel.get('LCL')?.detail).toBe('RAM 1');
-    expect(byLabel.get('ARG')?.detail).toBe('RAM 2');
-    expect(byLabel.get('THIS')?.detail).toBe('RAM 3');
-    expect(byLabel.get('THAT')?.detail).toBe('RAM 4');
-    expect(byLabel.get('SCREEN')?.detail).toBe('16384');
-    expect(byLabel.get('KBD')?.detail).toBe('24576');
+    // Predefined symbols must NOT appear
+    expect(byLabel.has('R0')).toBe(false);
+    expect(byLabel.has('R15')).toBe(false);
+    expect(byLabel.has('SP')).toBe(false);
+    expect(byLabel.has('SCREEN')).toBe(false);
+    expect(byLabel.has('KBD')).toBe(false);
+
+    // Typing @R or @SC returns empty when no matching user labels/vars exist
+    expect(getAsmCompletions({ docText: '@R', cursorOffset: 2 }).items).toEqual([]);
+    expect(getAsmCompletions({ docText: '@SC', cursorOffset: 3, explicit: true }).items).toEqual([]);
 
     // Filtered prefix on @co does not treat current half-typed line as a new variable
     const partialDoc = ['@counter', 'M=0', '@co'].join('\n');
@@ -416,61 +417,170 @@ describe('ASM Context-Aware Autocomplete', () => {
     expect(partialRes.items[0].detail).toBe('var · RAM 16');
   });
 
-  it('suppresses autocomplete on numeric @literals, inside // comments, and inside (LABEL) declarations', () => {
-    const numeric1 = '@123';
-    expect(getAsmCompletions({ docText: numeric1, cursorOffset: numeric1.length }).items).toEqual([]);
-
-    const numeric2 = '@16384';
-    expect(
-      getAsmCompletions({ docText: numeric2, cursorOffset: numeric2.length, explicit: true }).items
-    ).toEqual([]);
-
-    const commentDoc = '// @R0 D=M;JMP';
-    expect(getAsmCompletions({ docText: commentDoc, cursorOffset: commentDoc.length }).items).toEqual(
-      []
-    );
-    expect(getAsmCompletions({ docText: '// @', cursorOffset: 4, explicit: true }).items).toEqual([]);
-
-    const labelDecl = '(LO';
-    expect(getAsmCompletions({ docText: labelDecl, cursorOffset: labelDecl.length }).items).toEqual([]);
-
-    const blankLine = '   ';
-    expect(getAsmCompletions({ docText: blankLine, cursorOffset: blankLine.length }).items).toEqual([]);
-  });
-
   it('suggests all 7 jump mnemonics after ;', () => {
     const doc = 'D;';
     const res = getAsmCompletions({ docText: doc, cursorOffset: doc.length });
     expect(res.from).toBe(2);
-    expect(res.items.map((i) => i.label).sort()).toEqual(
-      ['JEQ', 'JGE', 'JGT', 'JLE', 'JLT', 'JMP', 'JNE']
-    );
+    expect(res.items.map((i) => i.label).sort()).toEqual([
+      'JEQ',
+      'JGE',
+      'JGT',
+      'JLE',
+      'JLT',
+      'JMP',
+      'JNE',
+    ]);
     expect(res.items.find((i) => i.label === 'JMP')?.detail).toBe('unconditional');
 
     const filtered = getAsmCompletions({ docText: '0;JG', cursorOffset: 4 });
     expect(filtered.items.map((i) => i.label).sort()).toEqual(['JGE', 'JGT']);
   });
 
-  it('suggests all 28 valid comp expressions after = and filters by prefix', () => {
-    const doc = 'D=';
-    const res = getAsmCompletions({ docText: doc, cursorOffset: doc.length });
-    expect(res.from).toBe(2);
-    const labels = res.items.map((i) => i.label).sort();
-    expect(labels).toEqual(Object.keys(COMP_TABLE).sort());
+  it('suppresses autocomplete for = comp, C-instruction starts, numeric @literals, comments, label decls, and blank lines', () => {
+    // No comp after '='
+    expect(getAsmCompletions({ docText: 'D=', cursorOffset: 2 }).items).toEqual([]);
+    expect(getAsmCompletions({ docText: 'M=D+', cursorOffset: 4, explicit: true }).items).toEqual([]);
 
-    const filtered = getAsmCompletions({ docText: 'M=D+', cursorOffset: 4 });
-    expect(filtered.from).toBe(2);
-    expect(filtered.items.map((i) => i.label).sort()).toEqual(['D+1', 'D+A', 'D+M']);
+    // No dest= prefixes or jump idioms at C-instruction start
+    expect(getAsmCompletions({ docText: 'D', cursorOffset: 1 }).items).toEqual([]);
+    expect(getAsmCompletions({ docText: 'AM', cursorOffset: 2, explicit: true }).items).toEqual([]);
+    expect(getAsmCompletions({ docText: '0', cursorOffset: 1, explicit: true }).items).toEqual([]);
+
+    // No numeric literals after '@'
+    expect(getAsmCompletions({ docText: '@123', cursorOffset: 4 }).items).toEqual([]);
+    expect(getAsmCompletions({ docText: '@16384', cursorOffset: 6, explicit: true }).items).toEqual([]);
+
+    // No suggestions inside // comments, (LABEL) decls, or blank lines
+    expect(getAsmCompletions({ docText: '// @foo D;JMP', cursorOffset: 13 }).items).toEqual([]);
+    expect(getAsmCompletions({ docText: '// @', cursorOffset: 4, explicit: true }).items).toEqual([]);
+    expect(getAsmCompletions({ docText: '(LO', cursorOffset: 3 }).items).toEqual([]);
+    expect(getAsmCompletions({ docText: '   ', cursorOffset: 3, explicit: true }).items).toEqual([]);
+  });
+});
+
+describe('ASM Debugger Step Back & 16-Bit Binary Formatting', () => {
+  it('restores registers, PC, cycles, RAM, and Screen state accurately via stepBack()', () => {
+    const asm = assemble(`
+      @42
+      D=A
+      @16
+      M=D
+      @SCREEN
+      M=-1
+      D=D+1
+      @16
+      M=D
+    `);
+    expect(asm.ok).toBe(true);
+
+    const cpu = new HackCPU(asm.rom);
+    cpu.recordHistory = true;
+    cpu.writeRam(16, 7);
+
+    // Record exact snapshots before each step
+    const snapshots: Array<{
+      A: number;
+      D: number;
+      PC: number;
+      cycles: number;
+      ram16: number;
+      screen0: number;
+      lastWritten: number;
+    }> = [];
+
+    for (let i = 0; i < asm.instructions.length; i++) {
+      snapshots.push({
+        A: cpu.A,
+        D: cpu.D,
+        PC: cpu.PC,
+        cycles: cpu.cycles,
+        ram16: cpu.readRam(16),
+        screen0: cpu.readRam(SCREEN_BASE),
+        lastWritten: cpu.lastWrittenRamAddr,
+      });
+      expect(cpu.step(true).ok).toBe(true);
+    }
+
+    expect(cpu.cycles).toBe(9);
+    expect(cpu.readRam(16)).toBe(43);
+    expect(cpu.readRam(SCREEN_BASE)).toBe(-1);
+    expect(cpu.screenNegOneCount).toBe(1);
+    expect(cpu.screenZeroCount).toBe(SCREEN_WORDS - 1);
+    expect(cpu.historyLength).toBe(9);
+    expect(cpu.canStepBack).toBe(true);
+
+    const screenVerBeforeUndo = cpu.screenVersion;
+
+    // Step back all the way to cycle 0 and assert exact state restoration at every cycle
+    for (let i = snapshots.length - 1; i >= 0; i--) {
+      expect(cpu.stepBack()).toBe(true);
+      const expected = snapshots[i];
+      expect(cpu.A).toBe(expected.A);
+      expect(cpu.D).toBe(expected.D);
+      expect(cpu.PC).toBe(expected.PC);
+      expect(cpu.cycles).toBe(expected.cycles);
+      expect(cpu.readRam(16)).toBe(expected.ram16);
+      expect(cpu.readRam(SCREEN_BASE)).toBe(expected.screen0);
+      expect(cpu.lastWrittenRamAddr).toBe(expected.lastWritten);
+    }
+
+    expect(cpu.screenVersion).toBeGreaterThan(screenVerBeforeUndo);
+    expect(cpu.screenNegOneCount).toBe(0);
+    expect(cpu.screenZeroCount).toBe(SCREEN_WORDS);
+    expect(cpu.canStepBack).toBe(false);
+    expect(cpu.historyLength).toBe(0);
+    expect(cpu.stepBack()).toBe(false);
   });
 
-  it('suggests dest= prefixes and jump idioms at the start of a C-instruction', () => {
-    const resD = getAsmCompletions({ docText: 'D', cursorOffset: 1 });
-    const dLabels = resD.items.map((i) => i.label);
-    expect(dLabels).toContain('D=');
-    expect(dLabels).toContain('D;JEQ');
-    expect(dLabels).toContain('D;JGT');
+  it('caps history cleanly at 500-step ring buffer capacity and stays disabled by default', () => {
+    const asm = assemble(`
+      (LOOP)
+      @16
+      M=M+1
+      @LOOP
+      0;JMP
+    `);
+    expect(asm.ok).toBe(true);
 
-    const resAM = getAsmCompletions({ docText: 'AM', cursorOffset: 2 });
-    expect(resAM.items.map((i) => i.label).sort()).toEqual(['AM=', 'AMD=']);
+    // Default recordHistory === false keeps zero history overhead
+    const fastCpu = new HackCPU(asm.rom);
+    fastCpu.runBatch(50);
+    expect(fastCpu.historyLength).toBe(0);
+    expect(fastCpu.canStepBack).toBe(false);
+
+    // Enabled history caps at CPU_HISTORY_CAPACITY (500) and rewinds accurately after wraparound
+    const dbgCpu = new HackCPU(asm.rom);
+    dbgCpu.recordHistory = true;
+    const totalCycles = CPU_HISTORY_CAPACITY + 40; // 540 cycles (4 cycles per loop iteration = 135 iterations)
+    dbgCpu.runBatch(totalCycles, { trackModified: true });
+
+    expect(dbgCpu.cycles).toBe(totalCycles);
+    expect(dbgCpu.readRam(16)).toBe(totalCycles / 4);
+    expect(dbgCpu.historyLength).toBe(CPU_HISTORY_CAPACITY);
+
+    let rewound = 0;
+    while (dbgCpu.stepBack()) {
+      rewound++;
+    }
+    expect(rewound).toBe(CPU_HISTORY_CAPACITY);
+    expect(dbgCpu.cycles).toBe(40);
+    expect(dbgCpu.readRam(16)).toBe(10); // 40 / 4 = 10 increments
+    expect(dbgCpu.canStepBack).toBe(false);
+    expect(dbgCpu.stepBack()).toBe(false);
+
+    // reset() clears history cleanly
+    dbgCpu.runBatch(12);
+    expect(dbgCpu.historyLength).toBe(12);
+    dbgCpu.reset();
+    expect(dbgCpu.historyLength).toBe(0);
+    expect(dbgCpu.canStepBack).toBe(false);
+  });
+
+  it('formats 16-bit signed values into 4x4 grouped binary strings', () => {
+    expect(toBin16Grouped(0)).toBe('0000 0000 0000 0000');
+    expect(toBin16Grouped(5)).toBe('0000 0000 0000 0101');
+    expect(toBin16Grouped(16384)).toBe('0100 0000 0000 0000');
+    expect(toBin16Grouped(-1)).toBe('1111 1111 1111 1111');
+    expect(toBin16Grouped(-32768)).toBe('1000 0000 0000 0000');
   });
 });

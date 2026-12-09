@@ -23,7 +23,9 @@ import {
 import { StoredLevelProgress } from '../../core/devPack/storage';
 import { runHdlTestsAsync } from '../../core/hdl/runner';
 import {
+  clearStoredSchematicLayout,
   hdlToSchematic,
+  loadStoredSchematicLayout,
   SchematicGraph,
   SchematicPinPositions,
 } from '../../core/hdl/schematic';
@@ -48,6 +50,8 @@ interface StoryHdlWorkspaceProps {
   progress: StoredLevelProgress | undefined;
   fontSize: number;
   numberFormat: NumberFormat;
+  autocompleteEnabled?: boolean;
+  showJumpToFail?: boolean;
   onChangeNumberFormat: (fmt: NumberFormat) => void;
   onSaveProgress: (levelId: string, next: StoredLevelProgress) => Promise<void>;
   onBack: () => void;
@@ -60,6 +64,8 @@ export function StoryHdlWorkspace({
   progress,
   fontSize,
   numberFormat,
+  autocompleteEnabled = true,
+  showJumpToFail = true,
   onChangeNumberFormat,
   onSaveProgress,
   onBack,
@@ -85,17 +91,23 @@ export function StoryHdlWorkspace({
   const abortRef = useRef<AbortController | null>(null);
   const saveTimerRef = useRef<number | null>(null);
 
+  const layoutStorageKey = `hacklab.studio.schematicLayout.story.${level.id}`;
+
   useEffect(() => {
     const initial = progress?.code ?? level.starterCode;
+    const storedLayout = loadStoredSchematicLayout(layoutStorageKey);
     setCode(initial);
     setResult(null);
     setRevealedHints(0);
     setRightTab('brief');
     setSchematicErrorBanner(null);
-    nodePositionsRef.current = {};
-    pinPositionsRef.current = { in: {}, out: {} };
+    nodePositionsRef.current = storedLayout?.nodes ?? {};
+    pinPositionsRef.current = storedLayout?.pins ?? { in: {}, out: {} };
     if (editorView === 'schematic') {
-      const parsed = hdlToSchematic(initial);
+      const parsed = hdlToSchematic(initial, {
+        prevPositions: nodePositionsRef.current,
+        prevPinPositions: pinPositionsRef.current,
+      });
       if (parsed.ok) setSchematicGraph(parsed.graph);
       else setEditorView('code');
     }
@@ -134,6 +146,7 @@ export function StoryHdlWorkspace({
     source: code,
     compileOptions: hdlConfig,
     testSteps: level.tests,
+    enableJumpToFail: showJumpToFail,
   });
 
   const liveCompileStatus = useMemo(
@@ -298,6 +311,7 @@ export function StoryHdlWorkspace({
             type="button"
             onClick={() => {
               handleCodeChange(level.starterCode);
+              clearStoredSchematicLayout(layoutStorageKey);
               nodePositionsRef.current = {};
               pinPositionsRef.current = { in: {}, out: {} };
               if (editorView === 'schematic') {
@@ -438,6 +452,7 @@ export function StoryHdlWorkspace({
                 compileStatus={liveCompileStatus}
                 liveSim={liveSim}
                 numberFormat={numberFormat}
+                layoutStorageKey={layoutStorageKey}
               />
             ) : (
               <CodeEditor
@@ -450,6 +465,7 @@ export function StoryHdlWorkspace({
                 }}
                 onRunShortcut={handleRun}
                 fontSize={fontSize}
+                autocompleteEnabled={autocompleteEnabled}
                 hdlConfig={hdlConfig}
               />
               )}
