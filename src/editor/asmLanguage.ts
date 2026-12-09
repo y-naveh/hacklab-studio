@@ -1,7 +1,7 @@
 import { HighlightStyle, StreamLanguage, syntaxHighlighting } from '@codemirror/language';
 import { Diagnostic as CmDiagnostic, linter } from '@codemirror/lint';
-import { StateEffect, StateField } from '@codemirror/state';
-import { Decoration, DecorationSet, EditorView } from '@codemirror/view';
+import { RangeSet, RangeSetBuilder, StateEffect, StateField } from '@codemirror/state';
+import { Decoration, DecorationSet, EditorView, gutter, GutterMarker } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
 import { assemble, JUMP_TABLE, PREDEFINED_SYMBOLS } from '../core/asm/assembler';
 
@@ -57,6 +57,7 @@ export const asmHighlightStyle = HighlightStyle.define([
 export const asmSyntaxExtension = [asmStreamLanguage, syntaxHighlighting(asmHighlightStyle)];
 
 export const setActivePcLineEffect = StateEffect.define<number | null>();
+export const setBreakpointLinesEffect = StateEffect.define<ReadonlySet<number>>();
 
 const activePcLineDeco = Decoration.line({ class: 'cm-active-pc-line' });
 
@@ -79,6 +80,69 @@ export const activePcLineField = StateField.define<DecorationSet>({
   },
   provide: (f) => EditorView.decorations.from(f),
 });
+
+class BreakpointDotMarker extends GutterMarker {
+  toDOM() {
+    const el = document.createElement('span');
+    el.className = 'cm-bp-dot';
+    el.title = 'Breakpoint (click to remove)';
+    return el;
+  }
+}
+
+class BreakpointSpacerMarker extends GutterMarker {
+  toDOM() {
+    const el = document.createElement('span');
+    el.className = 'cm-bp-spacer';
+    return el;
+  }
+}
+
+const bpDotMarker = new BreakpointDotMarker();
+const bpSpacerMarker = new BreakpointSpacerMarker();
+
+export const breakpointLinesField = StateField.define<RangeSet<GutterMarker>>({
+  create() {
+    return RangeSet.empty;
+  },
+  update(markers, tr) {
+    for (const effect of tr.effects) {
+      if (effect.is(setBreakpointLinesEffect)) {
+        const sorted = Array.from(effect.value)
+          .filter((n) => Number.isInteger(n) && n >= 1 && n <= tr.state.doc.lines)
+          .sort((a, b) => a - b);
+        const builder = new RangeSetBuilder<GutterMarker>();
+        for (const lineNum of sorted) {
+          const line = tr.state.doc.line(lineNum);
+          builder.add(line.from, line.from, bpDotMarker);
+        }
+        return builder.finish();
+      }
+    }
+    return markers.map(tr.changes);
+  },
+});
+
+export function createAsmBreakpointGutter(onToggleRef: {
+  current?: (line: number) => void;
+}) {
+  return [
+    breakpointLinesField,
+    gutter({
+      class: 'cm-breakpoint-gutter',
+      markers: (v) => v.state.field(breakpointLinesField),
+      initialSpacer: () => bpSpacerMarker,
+      domEventHandlers: {
+        mousedown(view, line) {
+          if (!onToggleRef.current) return false;
+          const lineNo = view.state.doc.lineAt(line.from).number;
+          onToggleRef.current(lineNo);
+          return true;
+        },
+      },
+    }),
+  ];
+}
 
 export function createAsmLinter() {
   return linter(

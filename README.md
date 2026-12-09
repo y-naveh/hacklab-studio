@@ -1,23 +1,28 @@
 # HackLab Studio
 
+**[Live Demo](https://y-naveh.github.io/hacklab-studio/)**
+
 Independent open-source educational hardware description & 16-bit assembly simulator and automated test runner.
 
 ## Overview
 
-HackLab Studio is a unified client-side browser IDE combining:
+HackLab Studio is a unified client-side browser IDE with a collapsible, resizable split-pane workspace combining:
 
-- **HDL Workbench & Hardware Simulator**
+- **HDL Workbench, Visual Schematic & Hardware Simulator**
   - Strict HDL lexer, parser, bus-slice validator, and 38 built-in standard behavioral chips
+  - Bidirectional **Code ↔ Visual Schematic** editor with drag/click wiring in either direction, cursor-anchored mouse-wheel zoom, freely draggable `IN`/`OUT` terminals, snap-to-grid, multi-select, live wire probing, and interactive test stepping
   - Combinational and clocked simulation (`eval`, `tick`, `tock`) with live pin inspection, internal wires, and interactive 512x256 monochrome display + keyboard + RAM/ROM inspection
   - Dual test runner supporting standard hardware `.tst` + `.cmp` scripts (plus optional `.hack` binary ROM loading) and custom declarative `.hdltest` / `.json` suites
   - Custom `.hdl` workspace dependency files and context-aware autocomplete
-- **ASM Workbench & 16-Bit CPU Test Runner**
+- **ASM Workbench & 16-Bit CPU Debugger / Test Runner**
   - Exact two-pass 16-bit assembler (28 ALU comp codes, 7 dest codes, 7 jump codes) with line-numbered diagnostics
-  - 16-bit CPU emulator (`Int16Array(24577)` RAM, `Uint16Array` ROM, 512x256 screen canvas, interactive keyboard) with live step/run debugger and RAM/ROM inspectors
+  - 16-bit CPU emulator (`Int16Array(24577)` RAM, `Uint16Array` ROM, 512x256 screen canvas, interactive keyboard)
+  - Live step-by-step debugger featuring `addr(var)` variable watch pills, ROM table & editor-gutter breakpoints, live execution trace (last/next instruction with changed-register highlights), RAM/ROM inspectors, and one-click test-case loading (including multi-phase I/O stepping)
   - Dual test runner supporting standard `.tst` + `.cmp` CPU scripts and custom `.hacktest` / `.json` suites (Halt Loop, Single-Phase Timed Run, Multi-Phase Continuous I/O, array & RAM range shorthands)
   - 0–100 Efficiency Grader (Calibrated target mode + Automatic static/dynamic analyzer)
-- **Local-Only External Pack Support (`.dev`)**
-  - Optionally import declarative `.dev` curriculum packs locally in Settings (or via drag-and-drop); stored strictly in browser `IndexedDB` with zero network uploads.
+- **Local-Only External Pack Support (`.dev`) & Progress Backup**
+  - Optionally import declarative `.dev` curriculum packs locally in Settings or via drag-and-drop; supports the compact binary `HLDEV1` (gzip+XOR) container as well as plain JSON fallback, stored strictly in browser `IndexedDB` with zero network uploads
+  - Export and restore local progress as JSON (`Merge` or `Replace` mode) directly from Settings
 
 ## Quick Start
 

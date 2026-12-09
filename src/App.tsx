@@ -8,9 +8,12 @@ import { StoryAsmWorkspace } from './components/story/StoryAsmWorkspace';
 import { StoryHdlWorkspace } from './components/story/StoryHdlWorkspace';
 import { StoryLevelSelect } from './components/story/StoryLevelSelect';
 import { decodeDevPackBytes } from './core/devPack/codec';
+import { triggerTextDownload } from './core/devPack/exportZip';
 import { HackLabDevPack } from './core/devPack/schema';
 import {
+  exportProgressBackup,
   importAndMergePack,
+  importProgressBackup,
   loadStoredPackState,
   removeLoadedPack,
   saveLevelProgress,
@@ -66,6 +69,8 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [packError, setPackError] = useState<string | null>(null);
   const [packNotice, setPackNotice] = useState<string | null>(null);
+  const [progressError, setProgressError] = useState<string | null>(null);
+  const [progressNotice, setProgressNotice] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
 
   const [hdlDrops, setHdlDrops] = useState<
@@ -152,6 +157,42 @@ export function App() {
       setHdlProgress((prev) => ({ ...prev, [levelId]: next }));
     } else {
       setAsmProgress((prev) => ({ ...prev, [levelId]: next }));
+    }
+  };
+
+  const handleExportProgress = async () => {
+    setProgressError(null);
+    setProgressNotice(null);
+    try {
+      const json = await exportProgressBackup();
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const filename = `hacklab-progress-${dateStr}.json`;
+      triggerTextDownload(json, filename, 'application/json');
+      setProgressNotice(`Exported progress backup to ${filename}.`);
+    } catch (err) {
+      setProgressError(err instanceof Error ? err.message : 'Failed to export progress backup.');
+    }
+  };
+
+  const handleImportProgressFile = async (file: File, mode: 'merge' | 'replace') => {
+    setProgressError(null);
+    setProgressNotice(null);
+    try {
+      const text = await file.text();
+      const res = await importProgressBackup(text, mode);
+      if (!res.ok || !res.hdlProgress || !res.asmProgress) {
+        setProgressError(res.error ?? 'Failed to import progress backup.');
+        return;
+      }
+      setHdlProgress(res.hdlProgress);
+      setAsmProgress(res.asmProgress);
+      const totalSaved =
+        Object.keys(res.hdlProgress).length + Object.keys(res.asmProgress).length;
+      setProgressNotice(
+        `${mode === 'merge' ? 'Merged' : 'Replaced with'} ${res.importedCount ?? 0} backup entr${(res.importedCount ?? 0) === 1 ? 'y' : 'ies'} (${totalSaved} total saved locally).`
+      );
+    } catch (err) {
+      setProgressError(err instanceof Error ? err.message : 'Failed to read progress backup file.');
     }
   };
 
@@ -504,6 +545,11 @@ export function App() {
           onRemovePack={handleRemovePack}
           packError={packError}
           packNotice={packNotice}
+          savedProgressCount={Object.keys(hdlProgress).length + Object.keys(asmProgress).length}
+          onExportProgress={handleExportProgress}
+          onImportProgressFile={handleImportProgressFile}
+          progressError={progressError}
+          progressNotice={progressNotice}
           onClose={() => setShowSettings(false)}
         />
       )}

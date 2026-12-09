@@ -57,6 +57,20 @@ interface TopoNode {
   outWidth: number;
 }
 
+export interface HdlLiveSignalEntry {
+  value: number;
+  width: number;
+}
+
+export interface HdlLiveSignalSnapshot {
+  inputs: Record<string, HdlLiveSignalEntry>;
+  outputs: Record<string, HdlLiveSignalEntry>;
+  internals: Record<string, HdlLiveSignalEntry>;
+  timeLabel: string;
+  /** Per-part output pin values keyed by deterministic schematic node ID (`PartName_1`, ...). */
+  partOutputs?: Record<string, Record<string, HdlLiveSignalEntry>>;
+}
+
 export interface CompileResult {
   ok: boolean;
   diagnostics: Diagnostic[];
@@ -179,6 +193,56 @@ export class ChipSimulator {
       width: w.width,
       value: this.internalWires[w.name] ?? 0,
     }));
+  }
+
+  getLiveSignalSnapshot(): HdlLiveSignalSnapshot {
+    const inputs: Record<string, HdlLiveSignalEntry> = {};
+    for (const p of this.inputs) {
+      inputs[p.name] = {
+        value: (this.chipInputs[p.name] ?? 0) & maskBits(p.width),
+        width: p.width,
+      };
+    }
+
+    const outputs: Record<string, HdlLiveSignalEntry> = {};
+    for (const p of this.outputs) {
+      outputs[p.name] = {
+        value: (this.chipOutputs[p.name] ?? 0) & maskBits(p.width),
+        width: p.width,
+      };
+    }
+
+    const internals: Record<string, HdlLiveSignalEntry> = {};
+    for (const w of this.internalWireDefs) {
+      internals[w.name] = {
+        value: (this.internalWires[w.name] ?? 0) & maskBits(w.width),
+        width: w.width,
+      };
+    }
+
+    const partOutputs: Record<string, Record<string, HdlLiveSignalEntry>> = {};
+    const typeCounters: Record<string, number> = {};
+    for (let i = 0; i < this.parts.length; i++) {
+      const part = this.parts[i];
+      typeCounters[part.name] = (typeCounters[part.name] ?? 0) + 1;
+      const nodeId = `${part.name}_${typeCounters[part.name]}`;
+      const pinMap: Record<string, HdlLiveSignalEntry> = {};
+      for (const outPin of part.spec.outputs) {
+        pinMap[outPin.name] = {
+          value: (this.partOutputValues[i][outPin.name] ?? 0) & maskBits(outPin.width),
+          width: outPin.width,
+        };
+      }
+      partOutputs[nodeId] = pinMap;
+    }
+
+    return {
+      inputs,
+      outputs,
+      internals,
+      timeLabel: this.timeLabel,
+      partOutputs,
+    };
   }
 
   private gatherPartPin(partIdx: number, inPin: string): void {

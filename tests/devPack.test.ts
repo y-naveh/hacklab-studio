@@ -13,7 +13,9 @@ import {
   validateDevPack,
 } from '../src/core/devPack/schema';
 import {
+  exportProgressBackup,
   importAndMergePack,
+  importProgressBackup,
   loadStoredPackState,
   removeLoadedPack,
   resetMemoryPackStorageForTests,
@@ -345,5 +347,125 @@ describe('.dev Pack Schema, Storage, Merge & Dynamic Export', () => {
     expect(state.hdlProgress['hdl-demo-1']?.bestScore).toBe(98);
     expect(state.asmProgress['asm-demo-1']?.solved).toBe(true);
     expect(state.asmProgress['asm-demo-1']?.bestScore).toBe(92);
+  });
+
+  it('exports and imports JSON progress backups with merge precedence, replace mode, and validation', async () => {
+    await saveLevelProgress('hdl', 'hdl-demo-1', {
+      solved: true,
+      bestScore: 95,
+      medal: 'gold',
+      bestPrimaryMetric: 12,
+      bestSecondaryMetric: 3,
+      attempts: 4,
+      code: '// local older high-score HDL',
+      updatedAt: 1000,
+    });
+    await saveLevelProgress('asm', 'asm-local-only', {
+      solved: true,
+      bestScore: 88,
+      medal: 'silver',
+      attempts: 2,
+      code: '// kept on merge',
+      updatedAt: 1500,
+    });
+
+    const exportedJson = await exportProgressBackup();
+    const parsedExport = JSON.parse(exportedJson);
+    expect(parsedExport.format).toBe('hacklab-progress-backup');
+    expect(parsedExport.version).toBe(1);
+    expect(typeof parsedExport.exportedAt).toBe('string');
+    expect(parsedExport.hdlProgress['hdl-demo-1'].bestScore).toBe(95);
+    expect(parsedExport.asmProgress['asm-local-only'].bestScore).toBe(88);
+
+    // Merge incoming backup: overlapping hdl-demo-1 has lower score (78) & unsolved,
+    // but newer code (updatedAt 2000) and better secondary metric (2)
+    const incomingBackup = JSON.stringify({
+      format: 'hacklab-progress-backup',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      hdlProgress: {
+        'hdl-demo-1': {
+          solved: false,
+          bestScore: 78,
+          medal: 'silver',
+          bestPrimaryMetric: 18,
+          bestSecondaryMetric: 2,
+          attempts: 6,
+          code: '// newer incoming HDL draft',
+          updatedAt: 2000,
+        },
+        'hdl-demo-2': {
+          solved: true,
+          bestScore: 99,
+          medal: 'master',
+          attempts: 1,
+          code: '// brand new HDL level',
+          updatedAt: 2500,
+        },
+      },
+      asmProgress: {
+        'asm-demo-1': {
+          solved: true,
+          bestScore: 91,
+          medal: 'gold',
+          attempts: 3,
+          code: '// incoming ASM',
+          updatedAt: 2100,
+        },
+      },
+    });
+
+    const mergedRes = await importProgressBackup(incomingBackup, 'merge');
+    expect(mergedRes.ok).toBe(true);
+    expect(mergedRes.importedCount).toBe(3);
+
+    const afterMerge = await loadStoredPackState();
+    // Overlapping hdl-demo-1 keeps solved=true, higher score 95, gold medal, lower metrics (12 & 2), and newest code
+    expect(afterMerge.hdlProgress['hdl-demo-1']).toEqual({
+      solved: true,
+      bestScore: 95,
+      medal: 'gold',
+      bestPrimaryMetric: 12,
+      bestSecondaryMetric: 2,
+      attempts: 6,
+      code: '// newer incoming HDL draft',
+      updatedAt: 2000,
+    });
+    // Untouched local level preserved and new levels added
+    expect(afterMerge.asmProgress['asm-local-only']?.bestScore).toBe(88);
+    expect(afterMerge.hdlProgress['hdl-demo-2']?.medal).toBe('master');
+    expect(afterMerge.asmProgress['asm-demo-1']?.bestScore).toBe(91);
+
+    // Replace mode cleanly replaces stored progress
+    const replacedRes = await importProgressBackup(incomingBackup, 'replace');
+    expect(replacedRes.ok).toBe(true);
+    const afterReplace = await loadStoredPackState();
+    expect(afterReplace.asmProgress['asm-local-only']).toBeUndefined();
+    expect(afterReplace.hdlProgress['hdl-demo-1']?.bestScore).toBe(78);
+    expect(afterReplace.hdlProgress['hdl-demo-2']?.bestScore).toBe(99);
+
+    // Reject malformed JSON, wrong format, and invalid entries
+    expect((await importProgressBackup('{not-json', 'merge')).ok).toBe(false);
+    expect(
+      (
+        await importProgressBackup(
+          JSON.stringify({ format: 'wrong-format', version: 1, hdlProgress: {}, asmProgress: {} }),
+          'merge'
+        )
+      ).ok
+    ).toBe(false);
+    expect(
+      (
+        await importProgressBackup(
+          JSON.stringify({
+            format: 'hacklab-progress-backup',
+            version: 1,
+            hdlProgress: { bad: { solved: 'yes', bestScore: 50, medal: 'none' } },
+            asmProgress: {},
+          }),
+          'merge'
+        )
+      ).ok
+    ).toBe(false);
   });
 });

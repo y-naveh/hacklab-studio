@@ -87,6 +87,49 @@ describe('ASM Assembler & CPU', () => {
     expect(cpu.readRam(5)).toBe(11);
     expect(cpu.A).toBe(11);
   });
+
+  it('pauses cleanly at ROM breakpoints and resumes without stalling on 0 steps', () => {
+    const res = assemble(`
+      @3
+      D=A
+      @counter
+      M=D
+      (LOOP)
+      @counter
+      MD=M-1
+      @LOOP
+      D;JGT
+      (END)
+      @END
+      0;JMP
+    `);
+    expect(res.ok).toBe(true);
+    const cpu = new HackCPU(res.rom);
+    const loopPc = res.labels.LOOP; // PC = 4
+    const breakpoints = new Set<number>([loopPc]);
+
+    // First run hits breakpoint at LOOP before executing PC=4
+    const r1 = cpu.runBatch(100, { breakpoints, stopOnHaltLoop: true });
+    expect(r1.stopped).toBe(true);
+    expect(r1.reason).toBe('breakpoint');
+    expect(cpu.PC).toBe(loopPc);
+    expect(cpu.readRam(16)).toBe(3);
+
+    // Resuming from LOOP executes the loop iteration and hits LOOP again on next iteration
+    const r2 = cpu.runBatch(100, { breakpoints, stopOnHaltLoop: true });
+    expect(r2.stopped).toBe(true);
+    expect(r2.reason).toBe('breakpoint');
+    expect(r2.steps).toBeGreaterThan(0);
+    expect(cpu.PC).toBe(loopPc);
+    expect(cpu.readRam(16)).toBe(2);
+
+    // Works even with batchSize=1 (slow Run mode)
+    const r3 = cpu.runBatch(1, { breakpoints: new Set<number>([loopPc + 1]) });
+    expect(r3.stopped).toBe(true);
+    expect(r3.reason).toBe('breakpoint');
+    expect(r3.steps).toBe(1);
+    expect(cpu.PC).toBe(loopPc + 1);
+  });
 });
 
 describe('ASM Execution Modes, Ranges & Efficiency Grader', () => {

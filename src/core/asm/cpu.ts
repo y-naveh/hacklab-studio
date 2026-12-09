@@ -30,6 +30,7 @@ export interface StepResult {
 export interface CpuRunOptions {
   stopOnHaltLoop?: boolean;
   trackModified?: boolean;
+  breakpoints?: ReadonlySet<number>;
 }
 
 /**
@@ -302,12 +303,19 @@ export class HackCPU {
     };
   }
 
-  public runBatch(maxSteps: number, options: CpuRunOptions = {}): { steps: number; stopped: boolean; reason?: 'halt' | 'eof' | 'error' } {
+  public runBatch(
+    maxSteps: number,
+    options: CpuRunOptions = {}
+  ): { steps: number; stopped: boolean; reason?: 'halt' | 'eof' | 'error' | 'breakpoint' } {
     const stopOnHaltLoop = options.stopOnHaltLoop ?? false;
     const trackModified = options.trackModified ?? false;
+    const breakpoints = options.breakpoints;
     let steps = 0;
 
     while (steps < maxSteps) {
+      if (steps > 0 && breakpoints?.has(this.PC)) {
+        return { steps, stopped: true, reason: 'breakpoint' };
+      }
       if (this.PC >= this.rom.length) {
         return { steps, stopped: true, reason: 'eof' };
       }
@@ -319,6 +327,9 @@ export class HackCPU {
         return { steps, stopped: true, reason: 'error' };
       }
       steps++;
+      if (breakpoints?.has(this.PC)) {
+        return { steps, stopped: true, reason: 'breakpoint' };
+      }
     }
     return { steps, stopped: false };
   }

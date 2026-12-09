@@ -1,4 +1,4 @@
-import { HackLabDevPack, mergeDevPacks, PackMedalResult } from './schema';
+import { getMedalRank, HackLabDevPack, mergeDevPacks, PackMedalResult } from './schema';
 
 export interface StoredLevelProgress {
   code?: string;
@@ -15,6 +15,22 @@ export interface StoredPackState {
   pack: HackLabDevPack | null;
   hdlProgress: Record<string, StoredLevelProgress>;
   asmProgress: Record<string, StoredLevelProgress>;
+}
+
+export interface ProgressBackupFile {
+  format: 'hacklab-progress-backup';
+  version: 1;
+  exportedAt: string;
+  hdlProgress: Record<string, StoredLevelProgress>;
+  asmProgress: Record<string, StoredLevelProgress>;
+}
+
+export interface ImportProgressResult {
+  ok: boolean;
+  error?: string;
+  hdlProgress?: Record<string, StoredLevelProgress>;
+  asmProgress?: Record<string, StoredLevelProgress>;
+  importedCount?: number;
 }
 
 const DB_NAME = 'hacklab-studio-local-db';
@@ -190,4 +206,218 @@ export async function removeLoadedPack(clearProgress: boolean): Promise<void> {
 export function resetMemoryPackStorageForTests(): void {
   memoryPackStore.clear();
   memoryProgressStore.clear();
+}
+
+const VALID_MEDALS = new Set<PackMedalResult>(['none', 'bronze', 'silver', 'gold', 'master']);
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+function sanitizeProgressEntry(raw: unknown): StoredLevelProgress | null {
+  if (!isPlainRecord(raw)) return null;
+  if (typeof raw.solved !== 'boolean') return null;
+  if (typeof raw.bestScore !== 'number' || !Number.isFinite(raw.bestScore)) return null;
+  if (typeof raw.medal !== 'string' || !VALID_MEDALS.has(raw.medal as PackMedalResult)) return null;
+
+  const attempts =
+    typeof raw.attempts === 'number' && Number.isFinite(raw.attempts) && raw.attempts >= 0
+      ? Math.floor(raw.attempts)
+      : 0;
+
+  const entry: StoredLevelProgress = {
+    solved: raw.solved,
+    bestScore: Math.max(0, Math.min(100, raw.bestScore)),
+    medal: raw.medal as PackMedalResult,
+    attempts,
+  };
+
+  if (typeof raw.code === 'string') entry.code = raw.code;
+  if (typeof raw.bestPrimaryMetric === 'number' && Number.isFinite(raw.bestPrimaryMetric)) {
+    entry.bestPrimaryMetric = raw.bestPrimaryMetric;
+  }
+  if (typeof raw.bestSecondaryMetric === 'number' && Number.isFinite(raw.bestSecondaryMetric)) {
+    entry.bestSecondaryMetric = raw.bestSecondaryMetric;
+  }
+  if (typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)) {
+    entry.updatedAt = raw.updatedAt;
+  }
+  return entry;
+}
+
+function parseProgressRecord(
+  raw: unknown,
+  label: string
+): { ok: true; map: Record<string, StoredLevelProgress> } | { ok: false; error: string } {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, error: `Backup field '${label}' must be an object.` };
+  }
+  const map: Record<string, StoredLevelProgress> = {};
+  for (const [levelId, val] of Object.entries(raw)) {
+    const clean = sanitizeProgressEntry(val);
+    if (!clean) {
+      return { ok: false, error: `Invalid progress entry for '${levelId}' in '${label}'.` };
+    }
+    map[levelId] = clean;
+  }
+  return { ok: true, map };
+}
+
+function pickBetterLowerMetric(a?: number, b?: number): number | undefined {
+  const aOk = typeof a === 'number' && Number.isFinite(a);
+  const bOk = typeof b === 'number' && Number.isFinite(b);
+  if (aOk && bOk) return Math.min(a, b);
+  if (aOk) return a;
+  if (bOk) return b;
+  return undefined;
+}
+
+function mergeProgressEntry(
+  existing: StoredLevelProgress,
+  incoming: StoredLevelProgress
+): StoredLevelProgress {
+  const existingTs = existing.updatedAt ?? 0;
+  const incomingTs = incoming.updatedAt ?? 0;
+
+  let code: string | undefined;
+  if (incoming.code !== undefined && existing.code !== undefined) {
+    code = incomingTs >= existingTs ? incoming.code : existing.code;
+  } else {
+    code = incoming.code ?? existing.code;
+  }
+
+  const bestPrimaryMetric = pickBetterLowerMetric(
+    existing.bestPrimaryMetric,
+    incoming.bestPrimaryMetric
+  );
+  const bestSecondaryMetric = pickBetterLowerMetric(
+    existing.bestSecondaryMetric,
+    incoming.bestSecondaryMetric
+  );
+  const maxTs = Math.max(existingTs, incomingTs);
+
+  return {
+    ...(code !== undefined ? { code } : {}),
+    solved: existing.solved || incoming.solved,
+    bestScore: Math.max(existing.bestScore, incoming.bestScore),
+    medal:
+      getMedalRank(incoming.medal) > getMedalRank(existing.medal)
+        ? incoming.medal
+        : existing.medal,
+    ...(bestPrimaryMetric !== undefined ? { bestPrimaryMetric } : {}),
+    ...(bestSecondaryMetric !== undefined ? { bestSecondaryMetric } : {}),
+    attempts: Math.max(existing.attempts, incoming.attempts),
+    ...(maxTs > 0 ? { updatedAt: maxTs } : {}),
+  };
+}
+
+function mergeProgressMaps(
+  existing: Record<string, StoredLevelProgress>,
+  incoming: Record<string, StoredLevelProgress>
+): Record<string, StoredLevelProgress> {
+  const out: Record<string, StoredLevelProgress> = { ...existing };
+  for (const [id, entry] of Object.entries(incoming)) {
+    out[id] = out[id] ? mergeProgressEntry(out[id], entry) : entry;
+  }
+  return out;
+}
+
+async function replaceAllProgressInStorage(
+  hdlProgress: Record<string, StoredLevelProgress>,
+  asmProgress: Record<string, StoredLevelProgress>
+): Promise<void> {
+  if (!hasIndexedDB()) {
+    memoryProgressStore.clear();
+    for (const [id, entry] of Object.entries(hdlProgress)) {
+      memoryProgressStore.set(`hdl:${id}`, entry);
+    }
+    for (const [id, entry] of Object.entries(asmProgress)) {
+      memoryProgressStore.set(`asm:${id}`, entry);
+    }
+    return;
+  }
+
+  const db = await openDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_PROGRESS, 'readwrite');
+      const store = tx.objectStore(STORE_PROGRESS);
+      store.clear();
+      for (const [id, entry] of Object.entries(hdlProgress)) {
+        store.put(entry, `hdl:${id}`);
+      }
+      for (const [id, entry] of Object.entries(asmProgress)) {
+        store.put(entry, `asm:${id}`);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function exportProgressBackup(): Promise<string> {
+  const { hdlProgress, asmProgress } = await loadStoredPackState();
+  const payload: ProgressBackupFile = {
+    format: 'hacklab-progress-backup',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    hdlProgress,
+    asmProgress,
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export async function importProgressBackup(
+  jsonText: string,
+  mode: 'merge' | 'replace'
+): Promise<ImportProgressResult> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return { ok: false, error: 'Invalid JSON syntax in progress backup file.' };
+  }
+
+  if (!isPlainRecord(parsed)) {
+    return { ok: false, error: 'Progress backup must be a JSON object.' };
+  }
+  if (parsed.format !== 'hacklab-progress-backup') {
+    return {
+      ok: false,
+      error: "Unrecognized backup format (expected format: 'hacklab-progress-backup').",
+    };
+  }
+  if (parsed.version !== 1) {
+    return { ok: false, error: `Unsupported progress backup version: ${String(parsed.version)}.` };
+  }
+
+  const parsedHdl = parseProgressRecord(parsed.hdlProgress, 'hdlProgress');
+  if (!parsedHdl.ok) return { ok: false, error: parsedHdl.error };
+  const parsedAsm = parseProgressRecord(parsed.asmProgress, 'asmProgress');
+  if (!parsedAsm.ok) return { ok: false, error: parsedAsm.error };
+
+  const importedCount =
+    Object.keys(parsedHdl.map).length + Object.keys(parsedAsm.map).length;
+
+  let finalHdl: Record<string, StoredLevelProgress>;
+  let finalAsm: Record<string, StoredLevelProgress>;
+
+  if (mode === 'merge') {
+    const existing = await loadStoredPackState();
+    finalHdl = mergeProgressMaps(existing.hdlProgress, parsedHdl.map);
+    finalAsm = mergeProgressMaps(existing.asmProgress, parsedAsm.map);
+  } else {
+    finalHdl = parsedHdl.map;
+    finalAsm = parsedAsm.map;
+  }
+
+  await replaceAllProgressInStorage(finalHdl, finalAsm);
+  return {
+    ok: true,
+    hdlProgress: finalHdl,
+    asmProgress: finalAsm,
+    importedCount,
+  };
 }

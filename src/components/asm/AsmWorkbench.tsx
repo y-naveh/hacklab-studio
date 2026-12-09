@@ -113,6 +113,16 @@ export function AsmWorkbench({
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<RunnerProgress | null>(null);
   const [activePcLine, setActivePcLine] = useState<number | null>(null);
+  const [breakpointLines, setBreakpointLines] = useState<Set<number>>(() => new Set());
+
+  const handleToggleBreakpointLine = (line: number) => {
+    setBreakpointLines((prev) => {
+      const next = new Set(prev);
+      if (next.has(line)) next.delete(line);
+      else next.add(line);
+      return next;
+    });
+  };
 
   const abortRef = useRef<AbortController | null>(null);
   const suiteImportRef = useRef<HTMLInputElement | null>(null);
@@ -237,6 +247,7 @@ export function AsmWorkbench({
     setTstResult(null);
     setAssemblyErrors([]);
     setImportError(null);
+    setBreakpointLines(new Set());
   };
 
   const handleSaveTestCase = (tc: TestCase) => {
@@ -354,6 +365,8 @@ export function AsmWorkbench({
             onChange={setCode}
             onRunShortcut={handleRun}
             activePcLine={rightTab === 'debugger' ? activePcLine : null}
+            breakpointLines={breakpointLines}
+            onToggleBreakpointLine={handleToggleBreakpointLine}
             fontSize={fontSize}
           />
             </div>
@@ -692,7 +705,14 @@ export function AsmWorkbench({
           )}
 
           {rightTab === 'debugger' && (
-            <AsmDebuggerPanel source={code} onActivePcLineChange={setActivePcLine} />
+            <AsmDebuggerPanel
+              source={code}
+              onActivePcLineChange={setActivePcLine}
+              breakpointLines={breakpointLines}
+              onToggleBreakpointLine={handleToggleBreakpointLine}
+              onClearBreakpoints={() => setBreakpointLines(new Set())}
+              debugTestCases={suite.tests}
+            />
           )}
         </div>
           </div>

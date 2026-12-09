@@ -27,7 +27,6 @@ import {
   SchematicGraph,
   SchematicPinPositions,
 } from '../../core/hdl/schematic';
-import { compileHDL } from '../../core/hdl/simulator';
 import {
   formatChipSignature,
   formatChipSnippet,
@@ -39,6 +38,7 @@ import { HdlEditorConfig } from '../../editor/hdlLanguage';
 import { HdlResultsPanel } from '../hdl/HdlResultsPanel';
 import { HdlSandboxPanel } from '../hdl/HdlSandboxPanel';
 import { HdlSchematicEditor, HdlSchematicHandle } from '../hdl/HdlSchematicEditor';
+import { useHdlLiveSim } from '../hdl/useHdlLiveSim';
 import { MedalBadge } from '../shared/MedalBadge';
 import { ResizableSplitPane, useStoredCollapsed } from '../shared/ResizableSplitPane';
 
@@ -130,15 +130,21 @@ export function StoryHdlWorkspace({
     [level]
   );
 
-  const liveCompileStatus = useMemo(() => {
-    const res = compileHDL(code, hdlConfig);
-    return {
-      ok: res.ok,
-      gateCost: res.gateCost,
-      criticalDepth: res.criticalDepth,
-      errorCount: res.diagnostics.filter((d) => d.severity === 'error').length,
-    };
-  }, [code, hdlConfig]);
+  const liveSim = useHdlLiveSim({
+    source: code,
+    compileOptions: hdlConfig,
+    testSteps: level.tests,
+  });
+
+  const liveCompileStatus = useMemo(
+    () => ({
+      ok: liveSim.compiled,
+      gateCost: liveSim.gateCost,
+      criticalDepth: liveSim.criticalDepth,
+      errorCount: liveSim.errorCount,
+    }),
+    [liveSim.compiled, liveSim.gateCost, liveSim.criticalDepth, liveSim.errorCount]
+  );
 
   const handleSwitchEditorView = (targetView: 'code' | 'schematic') => {
     if (targetView === 'code') {
@@ -430,6 +436,8 @@ export function StoryHdlWorkspace({
                 allowedParts={level.allowedParts}
                 maxPartInstances={level.maxPartInstances}
                 compileStatus={liveCompileStatus}
+                liveSim={liveSim}
+                numberFormat={numberFormat}
               />
             ) : (
               <CodeEditor
@@ -573,8 +581,7 @@ export function StoryHdlWorkspace({
 
             {rightTab === 'sandbox' && (
               <HdlSandboxPanel
-                source={code}
-                compileOptions={hdlConfig}
+                liveSim={liveSim}
                 numberFormat={numberFormat}
                 romPresets={level.romPresets}
               />

@@ -8,8 +8,10 @@ import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import {
   activePcLineField,
   asmSyntaxExtension,
+  createAsmBreakpointGutter,
   createAsmLinter,
   setActivePcLineEffect,
+  setBreakpointLinesEffect,
 } from './asmLanguage';
 import {
   createHdlAutocompleteSource,
@@ -29,6 +31,8 @@ interface CodeEditorProps {
   onChange: (val: string) => void;
   onRunShortcut?: () => void;
   activePcLine?: number | null;
+  breakpointLines?: ReadonlySet<number>;
+  onToggleBreakpointLine?: (line: number) => void;
   fontSize?: number;
   hdlConfig?: HdlEditorConfig;
 }
@@ -74,6 +78,35 @@ function buildEditorTheme(fontSize: number) {
         backgroundColor: '#1e293b',
         color: '#94a3b8',
       },
+      '.cm-breakpoint-gutter': {
+        width: '16px',
+        cursor: 'pointer',
+      },
+      '.cm-breakpoint-gutter .cm-gutterElement': {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '0 2px',
+      },
+      '.cm-breakpoint-gutter .cm-gutterElement:hover': {
+        backgroundColor: 'rgba(244, 63, 94, 0.14)',
+      },
+      '.cm-bp-dot': {
+        display: 'inline-block',
+        width: '9px',
+        height: '9px',
+        borderRadius: '9999px',
+        backgroundColor: '#f43f5e',
+        boxShadow: '0 0 6px rgba(244, 63, 94, 0.75)',
+      },
+      '.cm-bp-spacer': {
+        display: 'inline-block',
+        width: '9px',
+        height: '9px',
+      },
+      '.cm-lineNumbers .cm-gutterElement': {
+        cursor: 'pointer',
+      },
       '.cm-tooltip': {
         backgroundColor: '#0f172a',
         border: '1px solid #334155',
@@ -112,19 +145,33 @@ function buildEditorTheme(fontSize: number) {
   );
 }
 
+const EMPTY_BREAKPOINTS: ReadonlySet<number> = new Set();
+
 export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function CodeEditor(
-  { language, value, onChange, onRunShortcut, activePcLine = null, fontSize = 13, hdlConfig },
+  {
+    language,
+    value,
+    onChange,
+    onRunShortcut,
+    activePcLine = null,
+    breakpointLines,
+    onToggleBreakpointLine,
+    fontSize = 13,
+    hdlConfig,
+  },
   ref
 ) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onChangeRef = useRef(onChange);
   const onRunRef = useRef(onRunShortcut);
+  const onToggleBreakpointRef = useRef(onToggleBreakpointLine);
   const langComp = useRef(new Compartment());
   const themeComp = useRef(new Compartment());
 
   onChangeRef.current = onChange;
   onRunRef.current = onRunShortcut;
+  onToggleBreakpointRef.current = onToggleBreakpointLine;
 
   useImperativeHandle(ref, () => ({
     insertText(text: string) {
@@ -151,7 +198,12 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
         createHdlLinter(cfg),
       ];
     }
-    return [asmSyntaxExtension, activePcLineField, createAsmLinter()];
+    return [
+      asmSyntaxExtension,
+      activePcLineField,
+      createAsmBreakpointGutter(onToggleBreakpointRef),
+      createAsmLinter(),
+    ];
   };
 
   useEffect(() => {
@@ -169,7 +221,16 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
     const state = EditorState.create({
       doc: value,
       extensions: [
-        lineNumbers(),
+        lineNumbers({
+          domEventHandlers: {
+            mousedown(view, line) {
+              if (!onToggleBreakpointRef.current) return false;
+              const lineNo = view.state.doc.lineAt(line.from).number;
+              onToggleBreakpointRef.current(lineNo);
+              return true;
+            },
+          },
+        }),
         highlightActiveLineGutter(),
         highlightActiveLine(),
         history(),
@@ -236,6 +297,15 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
       effects: setActivePcLineEffect.of(activePcLine ?? null),
     });
   }, [activePcLine, language]);
+
+  // Sync breakpoint gutter dots in ASM mode
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || language !== 'asm') return;
+    view.dispatch({
+      effects: setBreakpointLinesEffect.of(breakpointLines ?? EMPTY_BREAKPOINTS),
+    });
+  }, [breakpointLines, language]);
 
   return <div ref={containerRef} className="h-full w-full overflow-hidden" />;
 });

@@ -1,14 +1,24 @@
 import {
+  Activity,
   AlertCircle,
+  BoxSelect,
   CheckCircle2,
+  Clock,
+  Hand,
   LayoutGrid,
+  Magnet,
   Maximize2,
+  Pause,
+  Play,
   Plus,
   Redo2,
+  RotateCcw,
   Search,
+  StepForward,
   Trash2,
   Undo2,
   X,
+  Zap,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -21,9 +31,11 @@ import {
   useRef,
   useState,
 } from 'react';
+import { formatBusValue } from '../../core/hdl/runner';
 import {
   autoLayoutSchematic,
   buildCustomChipSpecMap,
+  evaluateSchematicEdgeSignals,
   extractGraphPinPositions,
   formatSlice,
   getNodeDimensions,
@@ -35,6 +47,7 @@ import {
   resolveSchematicChipSpec,
   SchematicChipSpec,
   SchematicEdge,
+  SchematicEdgeSignal,
   SchematicEndpoint,
   SchematicGraph,
   SchematicNode,
@@ -47,7 +60,15 @@ import {
   TERMINAL_TOP_Y,
 } from '../../core/hdl/schematic';
 import { formatChipSignature, STANDARD_CHIPS } from '../../core/hdl/standardChips';
-import { BusSlice, PinDef, STANDARD_CHIP_NAMES, StandardChipName } from '../../core/hdl/types';
+import { parseHdlIntLiteral } from '../../core/hdl/testParser';
+import {
+  BusSlice,
+  NumberFormat,
+  PinDef,
+  STANDARD_CHIP_NAMES,
+  StandardChipName,
+} from '../../core/hdl/types';
+import { HdlLiveSimController } from './useHdlLiveSim';
 
 export interface HdlSchematicHandle {
   addNode(partName: string): void;
@@ -76,6 +97,8 @@ interface HdlSchematicEditorProps {
     criticalDepth: number;
     errorCount: number;
   };
+  liveSim?: HdlLiveSimController;
+  numberFormat?: NumberFormat;
 }
 
 interface PortDescriptor {
@@ -118,11 +141,47 @@ interface PinEditorModalState {
   originalName?: string;
 }
 
+interface LiveBusInputPrompt {
+  pinName: string;
+  width: number;
+  draft: string;
+  anchorX: number;
+  anchorY: number;
+}
+
+interface MarqueeBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
 type ActiveInteraction =
-  | { kind: 'node'; id: string; offsetX: number; offsetY: number }
-  | { kind: 'inPin'; pin: string; offsetX: number; offsetY: number }
-  | { kind: 'outPin'; pin: string; offsetX: number; offsetY: number }
-  | { kind: 'pan'; startClientX: number; startClientY: number; origPanX: number; origPanY: number }
+  | {
+      kind: 'groupDrag';
+      anchorKey: string;
+      startWorldX: number;
+      startWorldY: number;
+      anchorStartX: number;
+      anchorStartY: number;
+      origNodes: Record<string, SchematicPosition>;
+      origInPins: Record<string, SchematicPosition>;
+      origOutPins: Record<string, SchematicPosition>;
+    }
+  | {
+      kind: 'marquee';
+      startWorldX: number;
+      startWorldY: number;
+      additive: boolean;
+      baseSelection: Set<string>;
+    }
+  | {
+      kind: 'pan';
+      startClientX: number;
+      startClientY: number;
+      origPanX: number;
+      origPanY: number;
+    }
   | null;
 
 const PALETTE_GROUPS: Array<{ title: string; chips: StandardChipName[] }> = [
@@ -139,6 +198,7 @@ const PALETTE_GROUPS: Array<{ title: string; chips: StandardChipName[] }> = [
   { title: 'System', chips: ['Memory', 'CPU', 'Computer'] },
 ];
 
+const GRID_STEP = 16;
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 2.5;
 const WIRE_DRAG_THRESHOLD_PX = 5;
@@ -211,7 +271,6 @@ function isPortCompatible(a: PortDescriptor, b: PortDescriptor): boolean {
   if (a.key === b.key || a.side === b.side) return false;
   const src = a.side === 'source' ? a : b;
   const tgt = a.side === 'target' ? a : b;
-  // Visually disallow direct chipIn -> chipOut (HDL requires at least one part)
   if (src.endpoint.kind === 'chipIn' && tgt.endpoint.kind === 'chipOut') return false;
   return true;
 }
@@ -267,7 +326,6 @@ function buildWirePath(
     const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
     return { d, midX: (x1 + x2) / 2, midY: (y1 + y2) / 2 };
   }
-  // Feedback loop curve (target is left of or aligned with source)
   const loopOffset = 46;
   const bendY = Math.max(y1, y2) + 54;
   const d = `M ${x1} ${y1} C ${x1 + loopOffset} ${y1}, ${x1 + loopOffset} ${bendY}, ${(x1 + x2) / 2} ${bendY} S ${x2 - loopOffset} ${y2}, ${x2} ${y2}`;
@@ -279,6 +337,33 @@ function isTypingElement(target: EventTarget | null): boolean {
   if (!el) return false;
   const tag = el.tagName;
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(el.isContentEditable);
+}
+
+function boxesIntersect(
+  ax: number,
+  ay: number,
+  aw: number,
+  ah: number,
+  bx1: number,
+  by1: number,
+  bx2: number,
+  by2: number
+): boolean {
+  const minBx = Math.min(bx1, bx2);
+  const maxBx = Math.max(bx1, bx2);
+  const minBy = Math.min(by1, by2);
+  const maxBy = Math.max(by1, by2);
+  return ax <= maxBx && ax + aw >= minBx && ay <= maxBy && ay + ah >= minBy;
+}
+
+function formatCompactSignal(val: number, width: number, fmt: NumberFormat): string {
+  if (width === 1) return String(val & 1);
+  if (fmt === 'bin' && width > 8) {
+    // Keep wide 16-bit binary badges readable on wires/pills using hex fallback when very long?
+    // Actually full 16-bit binary fits in a slightly wider pill if user chose bin!
+    return formatBusValue(val, width, 'bin');
+  }
+  return formatBusValue(val, width, fmt);
 }
 
 export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEditorProps>(
@@ -294,6 +379,8 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       maxPartInstances,
       customChips,
       compileStatus,
+      liveSim,
+      numberFormat = 'dec',
     },
     ref
   ) {
@@ -303,40 +390,55 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     const [pan, setPan] = useState({ x: 0, y: 0 });
     const [zoom, setZoom] = useState(1);
     const [isPanning, setIsPanning] = useState(false);
-    const [draggingKey, setDraggingKey] = useState<string | null>(null);
+    const [isGroupDragging, setIsGroupDragging] = useState(false);
+    const [snapEnabled, setSnapEnabled] = useState(true);
+    const [cursorMode, setCursorMode] = useState<'pan' | 'select'>('pan');
+    const [liveSimEnabled, setLiveSimEnabled] = useState(true);
 
     const [search, setSearch] = useState('');
-    const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+    const [selectedItems, setSelectedItems] = useState<Set<string>>(() => new Set());
     const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+    const [marqueeBox, setMarqueeBox] = useState<MarqueeBox | null>(null);
     const [pendingWire, setPendingWire] = useState<PendingWire | null>(null);
     const [slicePrompt, setSlicePrompt] = useState<SlicePromptState | null>(null);
+    const [liveBusPrompt, setLiveBusPrompt] = useState<LiveBusInputPrompt | null>(null);
     const [toast, setToast] = useState<string | null>(null);
     const [editingWireEdgeId, setEditingWireEdgeId] = useState<string | null>(null);
     const [wireRenameDraft, setWireRenameDraft] = useState('');
     const [pinModal, setPinModal] = useState<PinEditorModalState | null>(null);
     const [pinNameDraft, setPinNameDraft] = useState('');
     const [pinWidthDraft, setPinWidthDraft] = useState('1');
+    const [recentlyChangedEdges, setRecentlyChangedEdges] = useState<Set<string>>(() => new Set());
 
     // Local Undo / Redo stacks for schematic mutations
     const [undoStack, setUndoStack] = useState<SchematicGraph[]>([]);
     const [redoStack, setRedoStack] = useState<SchematicGraph[]>([]);
     const placeStaggerRef = useRef(0);
 
-    // Ref-backed transform & mutable callbacks so window pointer/wheel listeners never suffer stale closures
+    // Refs synced with latest state so window pointer/wheel listeners never suffer stale closures
     const transformRef = useRef({ panX: 0, panY: 0, zoom: 1 });
     const interactionRef = useRef<ActiveInteraction>(null);
     const pendingWireRef = useRef<PendingWire | null>(null);
+    const selectedItemsRef = useRef<Set<string>>(selectedItems);
+    const snapEnabledRef = useRef(snapEnabled);
     const graphRef = useRef(graph);
     const customChipsRef = useRef(customChips);
     const onVisualMoveRef = useRef(onVisualMove);
     const onGraphEditRef = useRef(onGraphEdit);
     const onPositionsChangeRef = useRef(onPositionsChange);
 
+    selectedItemsRef.current = selectedItems;
+    snapEnabledRef.current = snapEnabled;
     graphRef.current = graph;
     customChipsRef.current = customChips;
     onVisualMoveRef.current = onVisualMove;
     onGraphEditRef.current = onGraphEdit;
     onPositionsChangeRef.current = onPositionsChange;
+
+    const setSelectedItemsSync = useCallback((next: Set<string>) => {
+      selectedItemsRef.current = next;
+      setSelectedItems(next);
+    }, []);
 
     const updateTransform = useCallback((nextPanX: number, nextPanY: number, nextZoom: number) => {
       transformRef.current = { panX: nextPanX, panY: nextPanY, zoom: nextZoom };
@@ -350,6 +452,9 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     }, []);
 
     const customSpecs = useMemo(() => buildCustomChipSpecMap(customChips), [customChips]);
+    const customSpecsRef = useRef(customSpecs);
+    customSpecsRef.current = customSpecs;
+
     const edgeWireNames = useMemo(() => resolveEdgeWireNames(graph, customChips), [graph, customChips]);
     const defaultOutX = useMemo(
       () => getDefaultOutColumnX(graph, customSpecs),
@@ -363,6 +468,42 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       for (const n of graph.nodes) counts[n.partName] = (counts[n.partName] ?? 0) + 1;
       return counts;
     }, [graph.nodes]);
+
+    // Live simulation signal evaluation for all edges
+    const showLiveOverlay = Boolean(
+      liveSim && liveSimEnabled && liveSim.compiled && liveSim.snapshot
+    );
+
+    const edgeSignals = useMemo<Record<string, SchematicEdgeSignal>>(() => {
+      if (!showLiveOverlay || !liveSim?.snapshot) return {};
+      return evaluateSchematicEdgeSignals(graph, liveSim.snapshot, customChips);
+    }, [showLiveOverlay, liveSim?.snapshot, graph, customChips]);
+
+    const prevEdgeSignals = useMemo<Record<string, SchematicEdgeSignal>>(() => {
+      if (!showLiveOverlay || !liveSim?.prevSnapshot) return {};
+      return evaluateSchematicEdgeSignals(graph, liveSim.prevSnapshot, customChips);
+    }, [showLiveOverlay, liveSim?.prevSnapshot, graph, customChips]);
+
+    // Briefly highlight edges whose live signal changed on the most recent eval/step
+    useEffect(() => {
+      if (!showLiveOverlay || !liveSim?.prevSnapshot) {
+        setRecentlyChangedEdges(new Set());
+        return;
+      }
+      const changed = new Set<string>();
+      for (const [edgeId, sig] of Object.entries(edgeSignals)) {
+        const prev = prevEdgeSignals[edgeId];
+        if (prev && prev.value !== sig.value) {
+          changed.add(edgeId);
+        }
+      }
+      if (changed.size === 0) return;
+      setRecentlyChangedEdges(changed);
+      const timer = window.setTimeout(() => {
+        setRecentlyChangedEdges(new Set());
+      }, 700);
+      return () => window.clearTimeout(timer);
+    }, [liveSim?.version, showLiveOverlay, edgeSignals, prevEdgeSignals, liveSim?.prevSnapshot]);
 
     // Unified port registry sharing exact coordinates with rendered SVG ports & Bezier wires
     const allPorts = useMemo<PortDescriptor[]>(() => {
@@ -428,11 +569,21 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     const allPortsRef = useRef(allPorts);
     allPortsRef.current = allPorts;
 
-    // Clean up stale selection / wiring if graph changes externally (e.g. workspace reset)
+    // Clean up stale selection / wiring if graph changes externally
     useEffect(() => {
-      if (selectedNodeId && !graph.nodes.some((n) => n.id === selectedNodeId)) {
-        setSelectedNodeId(null);
+      const validKeys = new Set<string>();
+      for (const n of graph.nodes) validKeys.add(`node:${n.id}`);
+      for (const p of graph.inputs) validKeys.add(`in:${p.name}`);
+      for (const p of graph.outputs) validKeys.add(`out:${p.name}`);
+
+      let changed = false;
+      const nextSel = new Set<string>();
+      for (const k of selectedItemsRef.current) {
+        if (validKeys.has(k)) nextSel.add(k);
+        else changed = true;
       }
+      if (changed) setSelectedItemsSync(nextSel);
+
       if (selectedEdgeId && !graph.edges.some((e) => e.id === selectedEdgeId)) {
         setSelectedEdgeId(null);
       }
@@ -442,13 +593,17 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       if (pendingWireRef.current && !portByKey.has(pendingWireRef.current.origin.key)) {
         setPendingWireSync(null);
       }
-    }, [graph, selectedNodeId, selectedEdgeId, editingWireEdgeId, portByKey, setPendingWireSync]);
+    }, [graph, selectedEdgeId, editingWireEdgeId, portByKey, setPendingWireSync, setSelectedItemsSync]);
 
     const showToast = useCallback((msg: string) => {
       setToast(msg);
       window.setTimeout(() => {
         setToast((prev) => (prev === msg ? null : prev));
       }, 3200);
+    }, []);
+
+    const snapCoord = useCallback((val: number): number => {
+      return snapEnabledRef.current ? Math.round(val / GRID_STEP) * GRID_STEP : Math.round(val);
     }, []);
 
     const clientToCanvas = useCallback((clientX: number, clientY: number) => {
@@ -496,7 +651,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         let idx = 1;
         while (existingNums.has(`${partName}_${idx}`)) idx++;
         const id = `${partName}_${idx}`;
-        const stagger = (placeStaggerRef.current++ % 6) * 28;
+        const stagger = (placeStaggerRef.current++ % 6) * 32;
 
         let x: number;
         let y: number;
@@ -509,8 +664,8 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
           if (rect && rect.width > 0 && rect.height > 0) {
             const centerWorldX = (rect.width * 0.45 - panX) / curZoom;
             const centerWorldY = (rect.height * 0.35 - panY) / curZoom;
-            x = Math.max(180, centerWorldX - 75 + stagger);
-            y = Math.max(40, centerWorldY - 30 + stagger);
+            x = Math.max(192, centerWorldX - 80 + stagger);
+            y = Math.max(48, centerWorldY - 32 + stagger);
           } else {
             x = 240 + stagger;
             y = 80 + stagger;
@@ -519,14 +674,14 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
         const nextGraph: SchematicGraph = {
           ...curGraph,
-          nodes: [...curGraph.nodes, { id, partName, x: Math.round(x), y: Math.round(y) }],
+          nodes: [...curGraph.nodes, { id, partName, x: snapCoord(x), y: snapCoord(y) }],
         };
-        setSelectedNodeId(id);
+        setSelectedItemsSync(new Set([`node:${id}`]));
         setSelectedEdgeId(null);
         setPendingWireSync(null);
         commitGraph(nextGraph);
       },
-      [maxPartInstances, commitGraph, showToast, setPendingWireSync]
+      [maxPartInstances, commitGraph, showToast, setPendingWireSync, setSelectedItemsSync, snapCoord]
     );
 
     useImperativeHandle(ref, () => ({
@@ -542,9 +697,9 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       setRedoStack((s) => [...s, graphRef.current]);
       setPendingWireSync(null);
       setSlicePrompt(null);
+      setLiveBusPrompt(null);
       setEditingWireEdgeId(null);
       setPinModal(null);
-      // Preserve current user-dragged IN/OUT pin positions for any pins still present in prev
       const curPins = extractGraphPinPositions(graphRef.current);
       const mergedIn: Record<string, SchematicPosition> = { ...(prev.inPositions ?? {}) };
       for (const pin of prev.inputs) {
@@ -564,6 +719,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       setUndoStack((s) => [...s, graphRef.current]);
       setPendingWireSync(null);
       setSlicePrompt(null);
+      setLiveBusPrompt(null);
       setEditingWireEdgeId(null);
       setPinModal(null);
       const curPins = extractGraphPinPositions(graphRef.current);
@@ -578,34 +734,72 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       commitGraph({ ...next, inPositions: mergedIn, outPositions: mergedOut }, false);
     }, [redoStack, commitGraph, setPendingWireSync]);
 
+    const deletableCount = useMemo(() => {
+      let count = selectedEdgeId ? 1 : 0;
+      for (const key of selectedItems) {
+        if (key.startsWith('node:')) count++;
+        else if (editableHeader && (key.startsWith('in:') || key.startsWith('out:'))) count++;
+      }
+      return count;
+    }, [selectedItems, selectedEdgeId, editableHeader]);
+
     const handleDeleteSelection = useCallback(() => {
       const curGraph = graphRef.current;
-      if (selectedNodeId) {
+      const sel = selectedItemsRef.current;
+
+      const nodeIdsToRemove = new Set<string>();
+      const inPinsToRemove = new Set<string>();
+      const outPinsToRemove = new Set<string>();
+
+      for (const key of sel) {
+        if (key.startsWith('node:')) {
+          nodeIdsToRemove.add(key.slice(5));
+        } else if (editableHeader && key.startsWith('in:')) {
+          inPinsToRemove.add(key.slice(3));
+        } else if (editableHeader && key.startsWith('out:')) {
+          outPinsToRemove.add(key.slice(4));
+        }
+      }
+
+      if (
+        nodeIdsToRemove.size > 0 ||
+        inPinsToRemove.size > 0 ||
+        outPinsToRemove.size > 0 ||
+        selectedEdgeId
+      ) {
+        const curPins = buildResolvedPinPositions(curGraph, defaultOutXRef.current);
+        const nextInPos = { ...curPins.in };
+        const nextOutPos = { ...curPins.out };
+        for (const p of inPinsToRemove) delete nextInPos[p];
+        for (const p of outPinsToRemove) delete nextOutPos[p];
+
         const nextGraph: SchematicGraph = {
           ...curGraph,
-          nodes: curGraph.nodes.filter((n) => n.id !== selectedNodeId),
-          edges: curGraph.edges.filter(
-            (e) =>
-              !(e.source.kind === 'partPin' && e.source.nodeId === selectedNodeId) &&
-              !(e.target.kind === 'partPin' && e.target.nodeId === selectedNodeId)
-          ),
+          inputs: curGraph.inputs.filter((p) => !inPinsToRemove.has(p.name)),
+          outputs: curGraph.outputs.filter((p) => !outPinsToRemove.has(p.name)),
+          nodes: curGraph.nodes.filter((n) => !nodeIdsToRemove.has(n.id)),
+          edges: curGraph.edges.filter((e) => {
+            if (selectedEdgeId && e.id === selectedEdgeId) return false;
+            if (e.source.kind === 'partPin' && nodeIdsToRemove.has(e.source.nodeId)) return false;
+            if (e.target.kind === 'partPin' && nodeIdsToRemove.has(e.target.nodeId)) return false;
+            if (e.source.kind === 'chipIn' && inPinsToRemove.has(e.source.pin)) return false;
+            if (e.target.kind === 'chipOut' && outPinsToRemove.has(e.target.pin)) return false;
+            return true;
+          }),
+          inPositions: nextInPos,
+          outPositions: nextOutPos,
         };
-        setSelectedNodeId(null);
+
+        // Keep any non-deleted pins (in Story Mode where editableHeader=false) unselected cleanly
+        setSelectedItemsSync(new Set());
         setSelectedEdgeId(null);
         setPendingWireSync(null);
         setSlicePrompt(null);
+        setLiveBusPrompt(null);
         setEditingWireEdgeId(null);
         commitGraph(nextGraph);
-      } else if (selectedEdgeId) {
-        const nextGraph: SchematicGraph = {
-          ...curGraph,
-          edges: curGraph.edges.filter((e) => e.id !== selectedEdgeId),
-        };
-        setSelectedEdgeId(null);
-        if (editingWireEdgeId === selectedEdgeId) setEditingWireEdgeId(null);
-        commitGraph(nextGraph);
       }
-    }, [selectedNodeId, selectedEdgeId, editingWireEdgeId, commitGraph, setPendingWireSync]);
+    }, [editableHeader, selectedEdgeId, commitGraph, setPendingWireSync, setSelectedItemsSync]);
 
     // Safe keyboard shortcuts: never intercept typing inside inputs/textareas/selects
     useEffect(() => {
@@ -617,20 +811,45 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         }
 
         if (e.key === 'Escape') {
-          if (pendingWireRef.current || slicePrompt || editingWireEdgeId || pinModal) {
+          if (
+            pendingWireRef.current ||
+            slicePrompt ||
+            liveBusPrompt ||
+            editingWireEdgeId ||
+            pinModal
+          ) {
             e.preventDefault();
             setPendingWireSync(null);
             setSlicePrompt(null);
+            setLiveBusPrompt(null);
             setEditingWireEdgeId(null);
             setPinModal(null);
+          } else if (selectedItemsRef.current.size > 0 || selectedEdgeId) {
+            setSelectedItemsSync(new Set());
+            setSelectedEdgeId(null);
           }
           return;
         }
 
         if (isTypingElement(e.target)) return;
 
+        // Ctrl/Cmd + A: select all movable items ONLY when schematic canvas has focus
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+          if (canvasWrapRef.current && canvasWrapRef.current.contains(document.activeElement)) {
+            e.preventDefault();
+            const cur = graphRef.current;
+            const all = new Set<string>();
+            for (const n of cur.nodes) all.add(`node:${n.id}`);
+            for (const p of cur.inputs) all.add(`in:${p.name}`);
+            for (const p of cur.outputs) all.add(`out:${p.name}`);
+            setSelectedEdgeId(null);
+            setSelectedItemsSync(all);
+          }
+          return;
+        }
+
         if (e.key === 'Delete' || e.key === 'Backspace') {
-          if (selectedNodeId || selectedEdgeId) {
+          if (selectedItemsRef.current.size > 0 || selectedEdgeId) {
             e.preventDefault();
             handleDeleteSelection();
           }
@@ -650,9 +869,9 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       window.addEventListener('keydown', onKeyDown);
       return () => window.removeEventListener('keydown', onKeyDown);
     }, [
-      selectedNodeId,
       selectedEdgeId,
       slicePrompt,
+      liveBusPrompt,
       editingWireEdgeId,
       pinModal,
       handleDeleteSelection,
@@ -660,9 +879,10 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       handleRedo,
       onRunShortcut,
       setPendingWireSync,
+      setSelectedItemsSync,
     ]);
 
-    // Native non-passive wheel listener for smooth zoom-toward-cursor (mouse wheel & trackpad)
+    // Native non-passive wheel listener for smooth zoom-toward-cursor
     useEffect(() => {
       const el = canvasWrapRef.current;
       if (!el) return;
@@ -737,13 +957,13 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     );
 
     const computeClampedPopoverPos = useCallback(
-      (clientPos?: { clientX: number; clientY: number }) => {
+      (clientPos?: { clientX: number; clientY: number }, popW = 328, popH = 200) => {
         const wrapRect = canvasWrapRef.current?.getBoundingClientRect();
-        const popW = 328;
-        const popH = 200;
         const pad = 12;
         if (!wrapRect) return { anchorX: 16, anchorY: 16 };
-        const rawX = clientPos ? clientPos.clientX - wrapRect.left - popW / 2 : (wrapRect.width - popW) / 2;
+        const rawX = clientPos
+          ? clientPos.clientX - wrapRect.left - popW / 2
+          : (wrapRect.width - popW) / 2;
         const rawY = clientPos ? clientPos.clientY - wrapRect.top + 14 : 44;
         const maxX = Math.max(pad, wrapRect.width - popW - pad);
         const maxY = Math.max(pad, wrapRect.height - popH - pad);
@@ -820,7 +1040,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       []
     );
 
-    // Window-level pointer tracking for gate dragging, IN/OUT terminal dragging, panning, and drag/click wiring
+    // Window-level pointer tracking for group drags, marquee selection, panning, and drag/click wiring
     useEffect(() => {
       const emitVisualUpdate = (nextGraph: SchematicGraph) => {
         const posMap: Record<string, SchematicPosition> = {};
@@ -842,52 +1062,128 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
       const handlePointerMove = (e: PointerEvent) => {
         const active = interactionRef.current;
-        if (active?.kind === 'node') {
-          const pt = clientToCanvas(e.clientX, e.clientY);
-          const nx = Math.round(pt.x - active.offsetX);
-          const ny = Math.round(pt.y - active.offsetY);
-          const curGraph = graphRef.current;
-          const existing = curGraph.nodes.find((n) => n.id === active.id);
-          if (!existing || (existing.x === nx && existing.y === ny)) return;
 
-          const nextNodes = curGraph.nodes.map((n) =>
-            n.id === active.id ? { ...n, x: nx, y: ny } : n
-          );
-          emitVisualUpdate({ ...curGraph, nodes: nextNodes });
-          return;
-        }
-
-        if (active?.kind === 'inPin') {
+        if (active?.kind === 'groupDrag') {
           const pt = clientToCanvas(e.clientX, e.clientY);
-          const nx = Math.round(pt.x - active.offsetX);
-          const ny = Math.round(pt.y - active.offsetY);
+          const rawAnchorX = active.anchorStartX + (pt.x - active.startWorldX);
+          const rawAnchorY = active.anchorStartY + (pt.y - active.startWorldY);
+          const targetAnchorX = snapCoord(rawAnchorX);
+          const targetAnchorY = snapCoord(rawAnchorY);
+          const dx = targetAnchorX - active.anchorStartX;
+          const dy = targetAnchorY - active.anchorStartY;
+
           const curGraph = graphRef.current;
           const curPinPos = buildResolvedPinPositions(curGraph, defaultOutXRef.current);
-          const prev = curPinPos.in[active.pin];
-          if (prev && prev.x === nx && prev.y === ny) return;
 
+          let anyChanged = false;
+          const nextNodes = curGraph.nodes.map((n) => {
+            const orig = active.origNodes[n.id];
+            if (!orig) return n;
+            const nx = orig.x + dx;
+            const ny = orig.y + dy;
+            if (nx !== n.x || ny !== n.y) anyChanged = true;
+            return { ...n, x: nx, y: ny };
+          });
+
+          const nextInPos = { ...curPinPos.in };
+          for (const [pinName, orig] of Object.entries(active.origInPins)) {
+            const nx = orig.x + dx;
+            const ny = orig.y + dy;
+            if (!nextInPos[pinName] || nextInPos[pinName].x !== nx || nextInPos[pinName].y !== ny) {
+              anyChanged = true;
+            }
+            nextInPos[pinName] = { x: nx, y: ny };
+          }
+
+          const nextOutPos = { ...curPinPos.out };
+          for (const [pinName, orig] of Object.entries(active.origOutPins)) {
+            const nx = orig.x + dx;
+            const ny = orig.y + dy;
+            if (!nextOutPos[pinName] || nextOutPos[pinName].x !== nx || nextOutPos[pinName].y !== ny) {
+              anyChanged = true;
+            }
+            nextOutPos[pinName] = { x: nx, y: ny };
+          }
+
+          if (!anyChanged) return;
           emitVisualUpdate({
             ...curGraph,
-            inPositions: { ...curPinPos.in, [active.pin]: { x: nx, y: ny } },
-            outPositions: curPinPos.out,
+            nodes: nextNodes,
+            inPositions: nextInPos,
+            outPositions: nextOutPos,
           });
           return;
         }
 
-        if (active?.kind === 'outPin') {
+        if (active?.kind === 'marquee') {
           const pt = clientToCanvas(e.clientX, e.clientY);
-          const nx = Math.round(pt.x - active.offsetX);
-          const ny = Math.round(pt.y - active.offsetY);
-          const curGraph = graphRef.current;
-          const curPinPos = buildResolvedPinPositions(curGraph, defaultOutXRef.current);
-          const prev = curPinPos.out[active.pin];
-          if (prev && prev.x === nx && prev.y === ny) return;
-
-          emitVisualUpdate({
-            ...curGraph,
-            inPositions: curPinPos.in,
-            outPositions: { ...curPinPos.out, [active.pin]: { x: nx, y: ny } },
+          setMarqueeBox({
+            x1: active.startWorldX,
+            y1: active.startWorldY,
+            x2: pt.x,
+            y2: pt.y,
           });
+
+          const curGraph = graphRef.current;
+          const curSpecs = customSpecsRef.current;
+          const curDefaultOutX = defaultOutXRef.current;
+          const hit = new Set<string>(active.additive ? active.baseSelection : []);
+
+          for (const node of curGraph.nodes) {
+            const dims = getNodeDimensions(resolveSchematicChipSpec(node.partName, curSpecs));
+            if (
+              boxesIntersect(
+                node.x,
+                node.y,
+                dims.width,
+                dims.height,
+                active.startWorldX,
+                active.startWorldY,
+                pt.x,
+                pt.y
+              )
+            ) {
+              hit.add(`node:${node.id}`);
+            }
+          }
+          curGraph.inputs.forEach((pin, idx) => {
+            const pos = resolveInPinPos(curGraph, pin.name, idx);
+            const dims = getTerminalDimensions(pin);
+            if (
+              boxesIntersect(
+                pos.x,
+                pos.y,
+                dims.width,
+                dims.height,
+                active.startWorldX,
+                active.startWorldY,
+                pt.x,
+                pt.y
+              )
+            ) {
+              hit.add(`in:${pin.name}`);
+            }
+          });
+          curGraph.outputs.forEach((pin, idx) => {
+            const pos = resolveOutPinPos(curGraph, pin.name, idx, curDefaultOutX);
+            const dims = getTerminalDimensions(pin);
+            if (
+              boxesIntersect(
+                pos.x,
+                pos.y,
+                dims.width,
+                dims.height,
+                active.startWorldX,
+                active.startWorldY,
+                pt.x,
+                pt.y
+              )
+            ) {
+              hit.add(`out:${pin.name}`);
+            }
+          });
+
+          setSelectedItemsSync(hit);
           return;
         }
 
@@ -920,7 +1216,8 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         if (interactionRef.current) {
           interactionRef.current = null;
           setIsPanning(false);
-          setDraggingKey(null);
+          setIsGroupDragging(false);
+          setMarqueeBox(null);
         }
 
         const pw = pendingWireRef.current;
@@ -960,7 +1257,8 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         if (interactionRef.current) {
           interactionRef.current = null;
           setIsPanning(false);
-          setDraggingKey(null);
+          setIsGroupDragging(false);
+          setMarqueeBox(null);
         }
         if (pendingWireRef.current?.phase === 'drag') {
           setPendingWireSync(null);
@@ -977,13 +1275,23 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         window.removeEventListener('pointercancel', handleCancelAll);
         window.removeEventListener('blur', handleCancelAll);
       };
-    }, [clientToCanvas, findNearestPort, setPendingWireSync, updateTransform]);
+    }, [
+      clientToCanvas,
+      findNearestPort,
+      setPendingWireSync,
+      setSelectedItemsSync,
+      snapCoord,
+      updateTransform,
+    ]);
 
-    const handlePortPointerDown = (
-      e: React.PointerEvent<SVGElement>,
-      port: PortDescriptor
+    const beginItemPointerDown = (
+      e: React.PointerEvent<SVGGElement>,
+      itemKey: string,
+      anchorPos: SchematicPosition
     ) => {
       e.stopPropagation();
+      canvasWrapRef.current?.focus();
+
       if (e.button === 2) {
         if (pendingWireRef.current) {
           e.preventDefault();
@@ -995,6 +1303,100 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       e.preventDefault();
 
       setSlicePrompt(null);
+      setLiveBusPrompt(null);
+      setEditingWireEdgeId(null);
+      setPinModal(null);
+
+      // If click-wiring is active and pointer is snapped near a compatible port, complete connection
+      if (pendingWireRef.current) {
+        const pw = pendingWireRef.current;
+        const pt = clientToCanvas(e.clientX, e.clientY);
+        const snapped =
+          pw.hoveredTarget ??
+          findNearestPort(pw.origin, pt.x, pt.y, transformRef.current.zoom, false);
+        if (snapped && snapped.key !== pw.origin.key && snapped.side !== pw.origin.side) {
+          const src = snapped.side === 'source' ? snapped : pw.origin;
+          const tgt = snapped.side === 'target' ? snapped : pw.origin;
+          setPendingWireSync(null);
+          finalizeWireConnection(src, tgt, { clientX: e.clientX, clientY: e.clientY });
+          return;
+        }
+        setPendingWireSync(null);
+      }
+
+      setSelectedEdgeId(null);
+
+      // Shift + Click toggles membership in multi-selection without immediately dragging
+      if (e.shiftKey) {
+        const next = new Set(selectedItemsRef.current);
+        if (next.has(itemKey)) next.delete(itemKey);
+        else next.add(itemKey);
+        setSelectedItemsSync(next);
+        return;
+      }
+
+      // If clicking an already-selected item inside a multi-selection, drag the whole group together
+      let movingSet: Set<string>;
+      if (selectedItemsRef.current.has(itemKey)) {
+        movingSet = new Set(selectedItemsRef.current);
+      } else {
+        movingSet = new Set([itemKey]);
+        setSelectedItemsSync(movingSet);
+      }
+
+      const curGraph = graphRef.current;
+      const curPinPos = buildResolvedPinPositions(curGraph, defaultOutXRef.current);
+      const origNodes: Record<string, SchematicPosition> = {};
+      const origInPins: Record<string, SchematicPosition> = {};
+      const origOutPins: Record<string, SchematicPosition> = {};
+
+      for (const k of movingSet) {
+        if (k.startsWith('node:')) {
+          const id = k.slice(5);
+          const n = curGraph.nodes.find((x) => x.id === id);
+          if (n) origNodes[id] = { x: n.x, y: n.y };
+        } else if (k.startsWith('in:')) {
+          const pin = k.slice(3);
+          if (curPinPos.in[pin]) origInPins[pin] = { ...curPinPos.in[pin] };
+        } else if (k.startsWith('out:')) {
+          const pin = k.slice(4);
+          if (curPinPos.out[pin]) origOutPins[pin] = { ...curPinPos.out[pin] };
+        }
+      }
+
+      const pt = clientToCanvas(e.clientX, e.clientY);
+      interactionRef.current = {
+        kind: 'groupDrag',
+        anchorKey: itemKey,
+        startWorldX: pt.x,
+        startWorldY: pt.y,
+        anchorStartX: anchorPos.x,
+        anchorStartY: anchorPos.y,
+        origNodes,
+        origInPins,
+        origOutPins,
+      };
+      setIsGroupDragging(true);
+    };
+
+    const handlePortPointerDown = (
+      e: React.PointerEvent<SVGElement>,
+      port: PortDescriptor
+    ) => {
+      e.stopPropagation();
+      canvasWrapRef.current?.focus();
+      if (e.button === 2) {
+        if (pendingWireRef.current) {
+          e.preventDefault();
+          setPendingWireSync(null);
+        }
+        return;
+      }
+      if (e.button !== 0) return;
+      e.preventDefault();
+
+      setSlicePrompt(null);
+      setLiveBusPrompt(null);
       setEditingWireEdgeId(null);
       setPinModal(null);
 
@@ -1013,7 +1415,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         }
       }
 
-      setSelectedNodeId(null);
+      setSelectedItemsSync(new Set());
       setSelectedEdgeId(null);
       setPendingWireSync({
         phase: 'drag',
@@ -1025,55 +1427,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         curY: port.y,
         hoveredTarget: null,
       });
-    };
-
-    const handleTerminalPointerDown = (
-      e: React.PointerEvent<SVGGElement>,
-      kind: 'in' | 'out',
-      pinName: string,
-      pos: SchematicPosition
-    ) => {
-      e.stopPropagation();
-      if (e.button === 2) {
-        if (pendingWireRef.current) {
-          e.preventDefault();
-          setPendingWireSync(null);
-        }
-        return;
-      }
-      if (e.button !== 0) return;
-      e.preventDefault();
-
-      setSlicePrompt(null);
-      setEditingWireEdgeId(null);
-      setPinModal(null);
-
-      if (pendingWireRef.current) {
-        const pw = pendingWireRef.current;
-        const pt = clientToCanvas(e.clientX, e.clientY);
-        const snapped =
-          pw.hoveredTarget ??
-          findNearestPort(pw.origin, pt.x, pt.y, transformRef.current.zoom, false);
-        if (snapped && snapped.key !== pw.origin.key && snapped.side !== pw.origin.side) {
-          const src = snapped.side === 'source' ? snapped : pw.origin;
-          const tgt = snapped.side === 'target' ? snapped : pw.origin;
-          setPendingWireSync(null);
-          finalizeWireConnection(src, tgt, { clientX: e.clientX, clientY: e.clientY });
-          return;
-        }
-        setPendingWireSync(null);
-      }
-
-      setSelectedNodeId(null);
-      setSelectedEdgeId(null);
-      const pt = clientToCanvas(e.clientX, e.clientY);
-      interactionRef.current = {
-        kind: kind === 'in' ? 'inPin' : 'outPin',
-        pin: pinName,
-        offsetX: pt.x - pos.x,
-        offsetY: pt.y - pos.y,
-      };
-      setDraggingKey(`${kind}:${pinName}`);
     };
 
     const handleTieOff = (nodeId: string, pin: string, value: 'true' | 'false') => {
@@ -1140,6 +1493,17 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
           : slicePrompt.target;
       setSlicePrompt(null);
       addConnectionEdge(nextSource, nextTarget);
+    };
+
+    const handleCommitLiveBusInput = () => {
+      if (!liveBusPrompt || !liveSim) return;
+      const parsed = parseHdlIntLiteral(liveBusPrompt.draft);
+      if (!parsed.ok) {
+        showToast(parsed.error);
+        return;
+      }
+      liveSim.setInput(liveBusPrompt.pinName, parsed.value);
+      setLiveBusPrompt(null);
     };
 
     const handleRenameWire = (edgeId: string) => {
@@ -1220,15 +1584,18 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         if (y + h > maxY) maxY = y + h;
       };
 
+      const inWingPad = showLiveOverlay ? 64 : 0;
+      const outWingPad = showLiveOverlay ? 80 : 0;
+
       curGraph.inputs.forEach((pin, idx) => {
         const pos = resolveInPinPos(curGraph, pin.name, idx);
         const dims = getTerminalDimensions(pin);
-        includeBox(pos.x, pos.y, dims.width, dims.height);
+        includeBox(pos.x - inWingPad, pos.y, dims.width + inWingPad, dims.height);
       });
       curGraph.outputs.forEach((pin, idx) => {
         const pos = resolveOutPinPos(curGraph, pin.name, idx, curDefaultOutX);
         const dims = getTerminalDimensions(pin);
-        includeBox(pos.x, pos.y, dims.width, dims.height);
+        includeBox(pos.x, pos.y, dims.width + outWingPad, dims.height);
       });
       for (const n of curGraph.nodes) {
         const dims = getNodeDimensions(resolveSchematicChipSpec(n.partName, customSpecs));
@@ -1253,6 +1620,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     const openAddPinModal = (kind: 'in' | 'out') => {
       setPendingWireSync(null);
       setSlicePrompt(null);
+      setLiveBusPrompt(null);
       setEditingWireEdgeId(null);
       setPinModal({ mode: 'add', kind });
       setPinNameDraft('');
@@ -1262,6 +1630,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     const openEditPinModal = (kind: 'in' | 'out', pin: PinDef) => {
       setPendingWireSync(null);
       setSlicePrompt(null);
+      setLiveBusPrompt(null);
       setEditingWireEdgeId(null);
       setPinModal({ mode: 'edit', kind, originalName: pin.name });
       setPinNameDraft(pin.name);
@@ -1301,9 +1670,11 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
             existingCoords.length > 0
               ? {
                   x: existingCoords[existingCoords.length - 1].x,
-                  y: Math.max(...existingCoords.map((c) => c.y)) + TERMINAL_HEIGHT + TERMINAL_ROW_GAP,
+                  y: snapCoord(
+                    Math.max(...existingCoords.map((c) => c.y)) + TERMINAL_HEIGHT + TERMINAL_ROW_GAP
+                  ),
                 }
-              : { x: TERMINAL_IN_X, y: TERMINAL_TOP_Y };
+              : { x: snapCoord(TERMINAL_IN_X), y: snapCoord(TERMINAL_TOP_Y) };
           setPinModal(null);
           commitGraph({
             ...curGraph,
@@ -1319,9 +1690,11 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
             existingCoords.length > 0
               ? {
                   x: existingCoords[existingCoords.length - 1].x,
-                  y: Math.max(...existingCoords.map((c) => c.y)) + TERMINAL_HEIGHT + TERMINAL_ROW_GAP,
+                  y: snapCoord(
+                    Math.max(...existingCoords.map((c) => c.y)) + TERMINAL_HEIGHT + TERMINAL_ROW_GAP
+                  ),
                 }
-              : { x: defaultOutXRef.current, y: TERMINAL_TOP_Y };
+              : { x: snapCoord(defaultOutXRef.current), y: snapCoord(TERMINAL_TOP_Y) };
           setPinModal(null);
           commitGraph({
             ...curGraph,
@@ -1333,7 +1706,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         return;
       }
 
-      // Edit existing pin (rename and/or resize) while preserving its dragged position & incident wires
       if (!orig) return;
       const nextInputs =
         pinModal.kind === 'in'
@@ -1403,6 +1775,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       };
       setPendingWireSync(null);
       setSlicePrompt(null);
+      setLiveBusPrompt(null);
       setEditingWireEdgeId(null);
       setPinModal(null);
       setSelectedEdgeId(null);
@@ -1417,7 +1790,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
       placeNode(partName, { x: pt.x - 75, y: pt.y - 30 });
     };
 
-    // Helper to render consistent, easy-to-grab port dot + highlight rings + generous transparent hit target
     const hitRadiusWorld = Math.min(28, Math.max(PORT_HIT_RADIUS, PORT_HIT_RADIUS / zoom));
     const renderPortTarget = (
       port: PortDescriptor,
@@ -1534,7 +1906,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                     const val = e.target.value.replace(/[^A-Za-z0-9_]/g, '');
                     commitGraph({ ...graphRef.current, chipName: val || 'Chip' });
                   }}
-                  className="w-28 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono-code font-semibold text-emerald-300 focus:border-emerald-500 focus:outline-none"
+                  className="w-24 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono-code font-semibold text-emerald-300 focus:border-emerald-500 focus:outline-none"
                 />
                 <button
                   type="button"
@@ -1559,7 +1931,49 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
               </span>
             )}
 
-            <div className="mx-1 h-4 w-px bg-slate-800" />
+            <div className="mx-0.5 h-4 w-px bg-slate-800" />
+
+            {/* Pan | Select Mode Pill */}
+            <div className="flex rounded-md border border-slate-700 bg-slate-950 p-0.5 text-[10px] font-medium">
+              <button
+                type="button"
+                onClick={() => setCursorMode('pan')}
+                title="Pan mode (Shift+Drag still draws marquee box)"
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
+                  cursorMode === 'pan'
+                    ? 'bg-slate-700 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Hand className="h-3 w-3" /> Pan
+              </button>
+              <button
+                type="button"
+                onClick={() => setCursorMode('select')}
+                title="Marquee Select mode (drag box to select multiple items)"
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
+                  cursorMode === 'select'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <BoxSelect className="h-3 w-3" /> Select
+              </button>
+            </div>
+
+            {/* Snap-to-Grid (16px) Toggle */}
+            <button
+              type="button"
+              onClick={() => setSnapEnabled((s) => !s)}
+              title="Toggle 16px Snap-to-Grid"
+              className={`inline-flex items-center gap-1 rounded border px-2 py-1 font-medium transition ${
+                snapEnabled
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                  : 'border-slate-700 bg-slate-800 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Magnet className="h-3 w-3" /> Snap
+            </button>
 
             <button
               type="button"
@@ -1585,7 +1999,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
               title="Auto-Layout IN, gates, and OUT columns"
               className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-200 hover:bg-slate-700"
             >
-              <LayoutGrid className="h-3 w-3 text-sky-400" /> Auto-Layout
+              <LayoutGrid className="h-3 w-3 text-sky-400" /> Layout
             </button>
             <button
               type="button"
@@ -1595,7 +2009,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
             >
               <ZoomIn className="h-3.5 w-3.5" />
             </button>
-            <span className="min-w-[36px] text-center font-mono-code text-[10px] text-slate-400">
+            <span className="min-w-[34px] text-center font-mono-code text-[10px] text-slate-400">
               {Math.round(zoom * 100)}%
             </span>
             <button
@@ -1614,14 +2028,14 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
             >
               <Maximize2 className="h-3.5 w-3.5" />
             </button>
-            {(selectedNodeId || selectedEdgeId) && (
+            {deletableCount > 0 && (
               <button
                 type="button"
                 onClick={handleDeleteSelection}
                 title="Delete selected (Del)"
                 className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-rose-200 hover:bg-rose-500/25"
               >
-                <Trash2 className="h-3 w-3" /> Delete
+                <Trash2 className="h-3 w-3" /> Delete ({deletableCount})
               </button>
             )}
           </div>
@@ -1641,6 +2055,151 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
             )}
           </div>
         </div>
+
+        {/* Live Simulation & Step-Through-Tests Bar */}
+        {liveSim && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-950/90 px-3 py-1.5 text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {liveSim.compiled ? (
+                <button
+                  type="button"
+                  onClick={() => setLiveSimEnabled((v) => !v)}
+                  title="Toggle live signal probing on wires & terminals"
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold transition ${
+                    liveSimEnabled
+                      ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                      : 'border-slate-700 bg-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Activity className="h-3 w-3" />
+                  Live Sim
+                </button>
+              ) : (
+                <span
+                  title={liveSim.diagnostics[0]?.message ?? 'Fix HDL errors to enable live simulation'}
+                  className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 font-medium text-amber-200"
+                >
+                  <AlertCircle className="h-3 w-3" />
+                  Incomplete HDL
+                </span>
+              )}
+
+              <span className="rounded bg-slate-900 px-2 py-0.5 font-mono-code text-emerald-300">
+                t = {liveSim.snapshot?.timeLabel ?? '0'}
+              </span>
+
+              <button
+                type="button"
+                disabled={!liveSim.compiled}
+                onClick={liveSim.eval}
+                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+              >
+                <Zap className="h-3 w-3 text-amber-400" /> Eval
+              </button>
+              <button
+                type="button"
+                disabled={!liveSim.compiled}
+                onClick={liveSim.tick}
+                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+              >
+                <Clock className="h-3 w-3 text-sky-400" /> Tick
+              </button>
+              <button
+                type="button"
+                disabled={!liveSim.compiled}
+                onClick={liveSim.tock}
+                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+              >
+                <Clock className="h-3 w-3 text-violet-400" /> Tock
+              </button>
+              <button
+                type="button"
+                disabled={!liveSim.compiled}
+                onClick={liveSim.tickTock}
+                className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+              >
+                <Play className="h-3 w-3" /> Cycle
+              </button>
+              <button
+                type="button"
+                disabled={!liveSim.compiled}
+                onClick={liveSim.reset}
+                title="Reset live simulator to t=0"
+                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-slate-300 hover:bg-slate-700 disabled:opacity-40"
+              >
+                <RotateCcw className="h-3 w-3" /> Reset
+              </button>
+            </div>
+
+            {/* Step-Through-Tests Controls */}
+            {liveSim.testSteps.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={
+                    !liveSim.compiled ||
+                    liveSim.currentStepIndex >= liveSim.testSteps.length - 1
+                  }
+                  onClick={() => {
+                    setLiveSimEnabled(true);
+                    liveSim.stepNextTest();
+                  }}
+                  className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-40"
+                >
+                  <StepForward className="h-3 w-3" />
+                  Step {Math.max(0, liveSim.currentStepIndex + 1)}/{liveSim.testSteps.length}
+                </button>
+                {liveSim.isPlaying ? (
+                  <button
+                    type="button"
+                    onClick={liveSim.pauseTestStepper}
+                    className="inline-flex items-center gap-1 rounded bg-amber-600 px-2 py-0.5 font-medium text-white hover:bg-amber-500"
+                  >
+                    <Pause className="h-3 w-3" /> Pause
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!liveSim.compiled}
+                    onClick={() => {
+                      setLiveSimEnabled(true);
+                      liveSim.playTestStepper();
+                    }}
+                    className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+                  >
+                    <Play className="h-3 w-3" /> Play
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={!liveSim.compiled || liveSim.currentStepIndex < 0}
+                  onClick={liveSim.resetTestStepper}
+                  title="Reset test stepper"
+                  className="rounded border border-slate-700 bg-slate-800 p-1 text-slate-300 hover:bg-slate-700 disabled:opacity-35"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                </button>
+
+                {liveSim.currentStepIndex >= 0 && liveSim.lastStepStatus !== 'idle' && (
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono-code text-[10px] font-semibold ${
+                      liveSim.lastStepStatus === 'pass'
+                        ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                        : 'border-rose-500/50 bg-rose-500/15 text-rose-200'
+                    }`}
+                  >
+                    {liveSim.lastStepLabel && (
+                      <span className="max-w-[110px] truncate font-sans font-normal text-slate-200">
+                        {liveSim.lastStepLabel}
+                      </span>
+                    )}
+                    <span>{liveSim.lastStepStatus === 'pass' ? 'PASS' : 'FAIL'}</span>
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Body: Left Palette + Main Interactive Canvas */}
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
@@ -1753,15 +2312,16 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
           {/* Interactive SVG Canvas */}
           <div
             ref={canvasWrapRef}
-            className="relative min-w-0 flex-1 overflow-hidden select-none"
+            tabIndex={0}
+            className="relative min-w-0 flex-1 overflow-hidden outline-none select-none"
             style={{ touchAction: 'none' }}
           >
             <svg
               ref={svgRef}
               className={`h-full w-full select-none ${
-                pendingWire
+                pendingWire || cursorMode === 'select'
                   ? 'cursor-crosshair'
-                  : isPanning || draggingKey
+                  : isPanning || isGroupDragging
                     ? 'cursor-grabbing'
                     : 'cursor-grab'
               }`}
@@ -1773,6 +2333,8 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                 }
               }}
               onPointerDown={(e) => {
+                canvasWrapRef.current?.focus();
+
                 if (e.button === 2) {
                   if (pendingWireRef.current) {
                     e.preventDefault();
@@ -1805,12 +2367,33 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                 if (!isBackground && e.button !== 1) return;
 
                 setSlicePrompt(null);
+                setLiveBusPrompt(null);
                 setEditingWireEdgeId(null);
                 setPinModal(null);
 
                 e.preventDefault();
+
+                // Marquee box selection on empty background when Shift held OR Select cursor mode active
+                if (e.button === 0 && (cursorMode === 'select' || e.shiftKey)) {
+                  const pt = clientToCanvas(e.clientX, e.clientY);
+                  const base = e.shiftKey ? new Set(selectedItemsRef.current) : new Set<string>();
+                  if (!e.shiftKey) {
+                    setSelectedItemsSync(new Set());
+                    setSelectedEdgeId(null);
+                  }
+                  interactionRef.current = {
+                    kind: 'marquee',
+                    startWorldX: pt.x,
+                    startWorldY: pt.y,
+                    additive: e.shiftKey,
+                    baseSelection: base,
+                  };
+                  setMarqueeBox({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
+                  return;
+                }
+
                 if (e.button === 0) {
-                  setSelectedNodeId(null);
+                  setSelectedItemsSync(new Set());
                   setSelectedEdgeId(null);
                 }
                 interactionRef.current = {
@@ -1826,14 +2409,33 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
               onDrop={handleCanvasDrop}
             >
               <defs>
-                <pattern id="hacklab-grid" width="24" height="24" patternUnits="userSpaceOnUse">
-                  <circle cx="1" cy="1" r="1" fill="#1e293b" />
+                {/* Pan- & Zoom-Synchronized 16px Dot Grid */}
+                <pattern
+                  id="hacklab-grid-16"
+                  width={GRID_STEP}
+                  height={GRID_STEP}
+                  patternUnits="userSpaceOnUse"
+                  patternTransform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}
+                >
+                  <circle
+                    cx={0.75}
+                    cy={0.75}
+                    r={snapEnabled ? 1 : 0.7}
+                    fill={snapEnabled ? '#26354d' : '#1a2436'}
+                  />
                 </pattern>
+                <filter id="hacklab-wire-glow" x="-20%" y="-20%" width="140%" height="140%">
+                  <feGaussianBlur stdDeviation="2.2" result="blur" />
+                  <feMerge>
+                    <feMergeNode in="blur" />
+                    <feMergeNode in="SourceGraphic" />
+                  </feMerge>
+                </filter>
               </defs>
-              <rect width="100%" height="100%" fill="url(#hacklab-grid)" data-bg="1" />
+              <rect width="100%" height="100%" fill="url(#hacklab-grid-16)" data-bg="1" />
 
               <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
-                {/* Wires (Bezier Edges — rendered underneath nodes & draggable terminals) */}
+                {/* Wires (Bezier Edges with Live Probing & Propagation Flash) */}
                 {graph.edges.map((edge) => {
                   if (edge.source.kind === 'const') return null;
                   const p1 = getPinPortPos(edge.source, graph, defaultOutX, customSpecs);
@@ -1843,7 +2445,11 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                   const { d, midX, midY } = buildWirePath(p1.x, p1.y, p2.x, p2.y);
                   const isSelected = selectedEdgeId === edge.id;
                   const src = edge.source;
+                  const liveSig = showLiveOverlay ? edgeSignals[edge.id] : undefined;
+                  const isRecentlyChanged = showLiveOverlay && recentlyChangedEdges.has(edge.id);
+
                   const isBus = (() => {
+                    if (liveSig) return liveSig.width > 1;
                     if (src.kind === 'chipIn') {
                       const p = graph.inputs.find((x) => x.name === src.pin);
                       const w = src.slice
@@ -1863,21 +2469,54 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                     return false;
                   })();
 
-                  const stroke = isSelected
-                    ? '#f43f5e'
-                    : isBus
+                  let stroke: string;
+                  let strokeWidth: number;
+                  let useGlow = false;
+
+                  if (isSelected) {
+                    stroke = '#f43f5e';
+                    strokeWidth = 3.5;
+                  } else if (liveSig) {
+                    if (liveSig.width === 1) {
+                      stroke = liveSig.isHigh ? '#10b981' : '#475569';
+                      strokeWidth = liveSig.isHigh ? 3 : 2;
+                      useGlow = liveSig.isHigh;
+                    } else {
+                      stroke = liveSig.isHigh ? '#38bdf8' : '#475569';
+                      strokeWidth = liveSig.isHigh ? 3.2 : 2.5;
+                      useGlow = liveSig.isHigh;
+                    }
+                  } else {
+                    stroke = isBus
                       ? '#f59e0b'
                       : edge.target.kind === 'chipOut'
                         ? '#34d399'
                         : '#38bdf8';
+                    strokeWidth = isBus ? 3 : 2;
+                  }
 
                   const wireName = edgeWireNames[edge.id];
                   const sliceLabel =
                     formatSlice(src.slice) ||
                     (edge.target.kind !== 'const' ? formatSlice(edge.target.slice) : '');
-                  const pillText = wireName
-                    ? `${wireName}${sliceLabel}`
-                    : sliceLabel || null;
+                  const liveValStr = liveSig
+                    ? formatCompactSignal(liveSig.value, liveSig.width, numberFormat)
+                    : null;
+
+                  let pillText: string | null = null;
+                  if (liveSig && liveValStr !== null) {
+                    if (liveSig.width > 1) {
+                      pillText = wireName
+                        ? `${wireName}${sliceLabel}=${liveValStr}`
+                        : `${sliceLabel ? `${sliceLabel}=` : ''}${liveValStr}`;
+                    } else if (wireName) {
+                      pillText = `${wireName}=${liveValStr}`;
+                    } else if (sliceLabel) {
+                      pillText = `${sliceLabel}=${liveValStr}`;
+                    }
+                  } else {
+                    pillText = wireName ? `${wireName}${sliceLabel}` : sliceLabel || null;
+                  }
 
                   return (
                     <g key={edge.id} className="cursor-pointer">
@@ -1888,21 +2527,36 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         strokeWidth={14}
                         onPointerDown={(e) => {
                           e.stopPropagation();
+                          canvasWrapRef.current?.focus();
                           if (e.button !== 0) return;
                           if (pendingWireRef.current) setPendingWireSync(null);
                           setSlicePrompt(null);
+                          setLiveBusPrompt(null);
                           setEditingWireEdgeId(null);
                           setPinModal(null);
                           setSelectedEdgeId(edge.id);
-                          setSelectedNodeId(null);
+                          setSelectedItemsSync(new Set());
                         }}
                       />
+                      {/* Brief signal propagation flash halo */}
+                      {isRecentlyChanged && (
+                        <path
+                          d={d}
+                          fill="none"
+                          stroke={liveSig?.isHigh ? '#34d399' : '#fbbf24'}
+                          strokeOpacity={0.45}
+                          strokeWidth={strokeWidth + 4.5}
+                          strokeLinecap="round"
+                          pointerEvents="none"
+                        />
+                      )}
                       <path
                         d={d}
                         fill="none"
                         stroke={stroke}
-                        strokeWidth={isSelected ? 3.5 : isBus ? 3 : 2}
+                        strokeWidth={strokeWidth}
                         strokeLinecap="round"
+                        filter={useGlow ? 'url(#hacklab-wire-glow)' : undefined}
                         pointerEvents="none"
                       />
                       {pillText && (
@@ -1910,12 +2564,14 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                           transform={`translate(${midX}, ${midY})`}
                           onPointerDown={(e) => {
                             e.stopPropagation();
+                            canvasWrapRef.current?.focus();
                             if (e.button !== 0) return;
                             if (pendingWireRef.current) setPendingWireSync(null);
                             setSlicePrompt(null);
+                            setLiveBusPrompt(null);
                             setPinModal(null);
                             setSelectedEdgeId(edge.id);
-                            setSelectedNodeId(null);
+                            setSelectedItemsSync(new Set());
                           }}
                           onDoubleClick={(e) => {
                             e.stopPropagation();
@@ -1926,19 +2582,37 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                           }}
                         >
                           <rect
-                            x={-(pillText.length * 3.6 + 8)}
+                            x={-(pillText.length * 3.3 + 8)}
                             y={-9}
-                            width={pillText.length * 7.2 + 16}
+                            width={pillText.length * 6.6 + 16}
                             height={18}
                             rx={9}
                             fill="#0f172a"
-                            stroke={isSelected ? '#f43f5e' : '#334155'}
-                            strokeWidth={1}
+                            stroke={
+                              isSelected
+                                ? '#f43f5e'
+                                : isRecentlyChanged
+                                  ? '#fbbf24'
+                                  : liveSig?.isHigh
+                                    ? liveSig.width === 1
+                                      ? '#10b981'
+                                      : '#38bdf8'
+                                    : '#334155'
+                            }
+                            strokeWidth={isRecentlyChanged ? 1.5 : 1}
                           />
                           <text
                             textAnchor="middle"
                             y={3.5}
-                            fill={isSelected ? '#fda4af' : '#cbd5e1'}
+                            fill={
+                              isSelected
+                                ? '#fda4af'
+                                : liveSig?.isHigh
+                                  ? liveSig.width === 1
+                                    ? '#6ee7b7'
+                                    : '#7dd3fc'
+                                  : '#cbd5e1'
+                            }
                             fontSize={10}
                             fontFamily="ui-monospace, monospace"
                             pointerEvents="none"
@@ -1951,40 +2625,128 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                   );
                 })}
 
-                {/* Individually Draggable Chip IN Terminals */}
+                {/* Individually Draggable Chip IN Terminals + Interactive Live Value Toggle */}
                 {graph.inputs.map((pin, idx) => {
                   const pos = resolveInPinPos(graph, pin.name, idx);
                   const dims = getTerminalDimensions(pin);
                   const port = portByKey.get(`chipIn:${pin.name}`);
+                  const itemKey = `in:${pin.name}`;
+                  const isItemSelected = selectedItems.has(itemKey);
                   const isOrigin = Boolean(port && pendingWire?.origin.key === port.key);
                   const isHovered = Boolean(port && pendingWire?.hoveredTarget?.key === port.key);
-                  const isDraggingThis = draggingKey === `in:${pin.name}`;
                   const strokeColor =
-                    isOrigin || isHovered || isDraggingThis
+                    isOrigin || isHovered || isItemSelected
                       ? '#34d399'
                       : pin.width > 1
                         ? '#d97706'
                         : '#0284c7';
 
+                  const liveInEntry = showLiveOverlay
+                    ? liveSim?.snapshot?.inputs[pin.name]
+                    : undefined;
+                  const liveInVal = liveInEntry?.value ?? 0;
+                  const liveInText = liveInEntry
+                    ? formatCompactSignal(liveInVal, pin.width, numberFormat)
+                    : null;
+                  const livePillW =
+                    liveInText !== null
+                      ? pin.width === 1
+                        ? 26
+                        : Math.max(42, Math.ceil(liveInText.length * 6.8 + 14))
+                      : 0;
+
                   return (
                     <g
                       key={`in-term-${pin.name}`}
                       transform={`translate(${pos.x}, ${pos.y})`}
-                      className={isDraggingThis ? 'cursor-grabbing' : 'cursor-grab'}
-                      onPointerDown={(e) => handleTerminalPointerDown(e, 'in', pin.name, pos)}
+                      className={isGroupDragging && isItemSelected ? 'cursor-grabbing' : 'cursor-grab'}
+                      onPointerDown={(e) => beginItemPointerDown(e, itemKey, pos)}
                       onDoubleClick={(e) => {
                         if (!editableHeader) return;
                         e.stopPropagation();
                         openEditPinModal('in', pin);
                       }}
                     >
+                      {/* Interactive Live Value Pill docked cleanly on left outer wing */}
+                      {liveInEntry && liveInText !== null && liveSim && (
+                        <g
+                          transform={`translate(${-livePillW - 5}, 2)`}
+                          className="cursor-pointer"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (pin.width === 1) {
+                              liveSim.setInput(pin.name, liveInVal ? 0 : 1);
+                            } else {
+                              const { anchorX, anchorY } = computeClampedPopoverPos(
+                                { clientX: e.clientX, clientY: e.clientY },
+                                260,
+                                120
+                              );
+                              setLiveBusPrompt({
+                                pinName: pin.name,
+                                width: pin.width,
+                                draft: formatBusValue(liveInVal, pin.width, numberFormat),
+                                anchorX,
+                                anchorY,
+                              });
+                            }
+                          }}
+                        >
+                          <rect
+                            width={livePillW}
+                            height={24}
+                            rx={6}
+                            fill={
+                              pin.width === 1
+                                ? liveInVal
+                                  ? '#065f46'
+                                  : '#1e293b'
+                                : liveInVal !== 0
+                                  ? '#0c4a6e'
+                                  : '#1e293b'
+                            }
+                            stroke={
+                              pin.width === 1
+                                ? liveInVal
+                                  ? '#34d399'
+                                  : '#475569'
+                                : liveInVal !== 0
+                                  ? '#38bdf8'
+                                  : '#475569'
+                            }
+                            strokeWidth={1.5}
+                          />
+                          <text
+                            x={livePillW / 2}
+                            y={15.5}
+                            textAnchor="middle"
+                            fill={
+                              pin.width === 1
+                                ? liveInVal
+                                  ? '#ecfdf5'
+                                  : '#94a3b8'
+                                : liveInVal !== 0
+                                  ? '#e0f2fe'
+                                  : '#94a3b8'
+                            }
+                            fontSize={10.5}
+                            fontWeight={700}
+                            fontFamily="ui-monospace, monospace"
+                            pointerEvents="none"
+                          >
+                            {liveInText}
+                          </text>
+                        </g>
+                      )}
+
                       <rect
                         width={dims.width}
                         height={dims.height}
                         rx={7}
                         fill="#0f172a"
                         stroke={strokeColor}
-                        strokeWidth={isOrigin || isHovered || isDraggingThis ? 2 : 1.4}
+                        strokeWidth={isOrigin || isHovered || isItemSelected ? 2.2 : 1.4}
                       />
                       {/* Subtle drag-grip dots on left */}
                       <g fill="#475569" pointerEvents="none">
@@ -2030,16 +2792,22 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         {pin.name}
                         {pin.width > 1 ? `[${pin.width}]` : ''}
                       </text>
-                      {/* Output port dot & generous hit target on right edge */}
                       {port &&
                         renderPortTarget(
                           port,
                           dims.width,
                           dims.height / 2,
-                          pin.width > 1 ? '#f59e0b' : '#38bdf8',
+                          liveInEntry
+                            ? liveInVal !== 0
+                              ? pin.width === 1
+                                ? '#10b981'
+                                : '#38bdf8'
+                              : '#475569'
+                            : pin.width > 1
+                              ? '#f59e0b'
+                              : '#38bdf8',
                           6
                         )}
-                      {/* Editable header controls (rendered after port so clicks stay strictly isolated) */}
                       {editableHeader && (
                         <g onPointerDown={(e) => e.stopPropagation()}>
                           <rect
@@ -2094,27 +2862,52 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                   );
                 })}
 
-                {/* Individually Draggable Chip OUT Terminals */}
+                {/* Individually Draggable Chip OUT Terminals + Live Value & Test Check Badge */}
                 {graph.outputs.map((pin, idx) => {
                   const pos = resolveOutPinPos(graph, pin.name, idx, defaultOutX);
                   const dims = getTerminalDimensions(pin);
                   const port = portByKey.get(`chipOut:${pin.name}`);
+                  const itemKey = `out:${pin.name}`;
+                  const isItemSelected = selectedItems.has(itemKey);
                   const isOrigin = Boolean(port && pendingWire?.origin.key === port.key);
                   const isHovered = Boolean(port && pendingWire?.hoveredTarget?.key === port.key);
-                  const isDraggingThis = draggingKey === `out:${pin.name}`;
+
+                  const liveOutEntry = showLiveOverlay
+                    ? liveSim?.snapshot?.outputs[pin.name]
+                    : undefined;
+                  const liveOutVal = liveOutEntry?.value ?? 0;
+                  const check = showLiveOverlay ? liveSim?.outputChecks[pin.name] : undefined;
+
                   const strokeColor =
-                    isOrigin || isHovered || isDraggingThis
-                      ? '#34d399'
-                      : pin.width > 1
-                        ? '#d97706'
-                        : '#059669';
+                    check && !check.pass
+                      ? '#f43f5e'
+                      : isOrigin || isHovered || isItemSelected
+                        ? '#34d399'
+                        : pin.width > 1
+                          ? '#d97706'
+                          : '#059669';
+
+                  const liveOutText = liveOutEntry
+                    ? formatCompactSignal(liveOutVal, pin.width, numberFormat)
+                    : null;
+                  const expText =
+                    check && !check.pass && check.expected !== '*'
+                      ? `exp ${formatCompactSignal(check.expected, pin.width, numberFormat)}`
+                      : null;
+                  const outPillText = expText ? `${liveOutText} (${expText})` : liveOutText;
+                  const outPillW =
+                    outPillText !== null
+                      ? pin.width === 1 && !expText
+                        ? 26
+                        : Math.max(42, Math.ceil(outPillText.length * 6.6 + 14))
+                      : 0;
 
                   return (
                     <g
                       key={`out-term-${pin.name}`}
                       transform={`translate(${pos.x}, ${pos.y})`}
-                      className={isDraggingThis ? 'cursor-grabbing' : 'cursor-grab'}
-                      onPointerDown={(e) => handleTerminalPointerDown(e, 'out', pin.name, pos)}
+                      className={isGroupDragging && isItemSelected ? 'cursor-grabbing' : 'cursor-grab'}
+                      onPointerDown={(e) => beginItemPointerDown(e, itemKey, pos)}
                       onDoubleClick={(e) => {
                         if (!editableHeader) return;
                         e.stopPropagation();
@@ -2127,9 +2920,8 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         rx={7}
                         fill="#0f172a"
                         stroke={strokeColor}
-                        strokeWidth={isOrigin || isHovered || isDraggingThis ? 2 : 1.4}
+                        strokeWidth={isOrigin || isHovered || isItemSelected || Boolean(check) ? 2.2 : 1.4}
                       />
-                      {/* Pin Label */}
                       <text
                         x={14}
                         y={18}
@@ -2142,7 +2934,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         {pin.name}
                         {pin.width > 1 ? `[${pin.width}]` : ''}
                       </text>
-                      {/* OUT Badge */}
                       <rect
                         x={dims.width - 40}
                         y={6}
@@ -2164,7 +2955,6 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                       >
                         OUT
                       </text>
-                      {/* Subtle drag-grip dots on right */}
                       <g fill="#475569" pointerEvents="none">
                         <circle cx={dims.width - 10.5} cy={9.5} r={1} />
                         <circle cx={dims.width - 10.5} cy={14} r={1} />
@@ -2173,16 +2963,22 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         <circle cx={dims.width - 7} cy={14} r={1} />
                         <circle cx={dims.width - 7} cy={18.5} r={1} />
                       </g>
-                      {/* Input port dot & generous hit target on left edge */}
                       {port &&
                         renderPortTarget(
                           port,
                           0,
                           dims.height / 2,
-                          pin.width > 1 ? '#f59e0b' : '#34d399',
+                          liveOutEntry
+                            ? liveOutVal !== 0
+                              ? pin.width === 1
+                                ? '#10b981'
+                                : '#38bdf8'
+                              : '#475569'
+                            : pin.width > 1
+                              ? '#f59e0b'
+                              : '#34d399',
                           6
                         )}
-                      {/* Editable header controls */}
                       {editableHeader && (
                         <g onPointerDown={(e) => e.stopPropagation()}>
                           <rect
@@ -2233,6 +3029,59 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                           </text>
                         </g>
                       )}
+
+                      {/* Live Output Value Pill docked cleanly on right outer wing */}
+                      {liveOutEntry && outPillText !== null && (
+                        <g transform={`translate(${dims.width + 5}, 2)`} pointerEvents="none">
+                          <rect
+                            width={outPillW}
+                            height={24}
+                            rx={6}
+                            fill={
+                              check
+                                ? check.pass
+                                  ? '#065f46'
+                                  : '#881337'
+                                : liveOutVal !== 0
+                                  ? pin.width === 1
+                                    ? '#065f46'
+                                    : '#0c4a6e'
+                                  : '#1e293b'
+                            }
+                            stroke={
+                              check
+                                ? check.pass
+                                  ? '#34d399'
+                                  : '#fb7185'
+                                : liveOutVal !== 0
+                                  ? pin.width === 1
+                                    ? '#10b981'
+                                    : '#38bdf8'
+                                  : '#475569'
+                            }
+                            strokeWidth={check ? 2 : 1.5}
+                          />
+                          <text
+                            x={outPillW / 2}
+                            y={15.5}
+                            textAnchor="middle"
+                            fill={
+                              check
+                                ? check.pass
+                                  ? '#ecfdf5'
+                                  : '#ffe4e6'
+                                : liveOutVal !== 0
+                                  ? '#ecfdf5'
+                                  : '#94a3b8'
+                            }
+                            fontSize={10.5}
+                            fontWeight={700}
+                            fontFamily="ui-monospace, monospace"
+                          >
+                            {outPillText}
+                          </text>
+                        </g>
+                      )}
                     </g>
                   );
                 })}
@@ -2241,59 +3090,17 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                 {graph.nodes.map((node: SchematicNode) => {
                   const spec = resolveSchematicChipSpec(node.partName, customSpecs);
                   const dims = getNodeDimensions(spec);
-                  const isSelected = selectedNodeId === node.id;
-                  const isDraggingThis = draggingKey === `node:${node.id}`;
+                  const itemKey = `node:${node.id}`;
+                  const isSelected = selectedItems.has(itemKey);
 
                   return (
                     <g
                       key={node.id}
                       transform={`translate(${node.x}, ${node.y})`}
-                      className={isDraggingThis ? 'cursor-grabbing' : 'cursor-grab'}
-                      onPointerDown={(e) => {
-                        e.stopPropagation();
-                        if (e.button === 2) {
-                          if (pendingWireRef.current) {
-                            e.preventDefault();
-                            setPendingWireSync(null);
-                          }
-                          return;
-                        }
-                        if (e.button !== 0) return;
-                        e.preventDefault();
-
-                        setSlicePrompt(null);
-                        setEditingWireEdgeId(null);
-                        setPinModal(null);
-                        if (pendingWireRef.current) {
-                          const pw = pendingWireRef.current;
-                          const pt = clientToCanvas(e.clientX, e.clientY);
-                          const snapped =
-                            pw.hoveredTarget ??
-                            findNearestPort(pw.origin, pt.x, pt.y, transformRef.current.zoom, false);
-                          if (snapped && snapped.key !== pw.origin.key && snapped.side !== pw.origin.side) {
-                            const src = snapped.side === 'source' ? snapped : pw.origin;
-                            const tgt = snapped.side === 'target' ? snapped : pw.origin;
-                            setPendingWireSync(null);
-                            finalizeWireConnection(src, tgt, {
-                              clientX: e.clientX,
-                              clientY: e.clientY,
-                            });
-                            return;
-                          }
-                          setPendingWireSync(null);
-                        }
-
-                        setSelectedNodeId(node.id);
-                        setSelectedEdgeId(null);
-                        const pt = clientToCanvas(e.clientX, e.clientY);
-                        interactionRef.current = {
-                          kind: 'node',
-                          id: node.id,
-                          offsetX: pt.x - node.x,
-                          offsetY: pt.y - node.y,
-                        };
-                        setDraggingKey(`node:${node.id}`);
-                      }}
+                      className={isGroupDragging && isSelected ? 'cursor-grabbing' : 'cursor-grab'}
+                      onPointerDown={(e) =>
+                        beginItemPointerDown(e, itemKey, { x: node.x, y: node.y })
+                      }
                     >
                       <rect
                         width={dims.width}
@@ -2301,7 +3108,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         rx={8}
                         fill="#0f172a"
                         stroke={isSelected ? '#34d399' : spec?.clocked ? '#a78bfa' : '#334155'}
-                        strokeWidth={isSelected ? 2.2 : 1.5}
+                        strokeWidth={isSelected ? 2.4 : 1.5}
                       />
                       {/* Header Bar */}
                       <rect
@@ -2443,6 +3250,9 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                       {(spec?.outputs ?? []).map((pin, idx) => {
                         const py = getPartPinY(idx);
                         const port = portByKey.get(`partOut:${node.id}:${pin.name}`);
+                        const livePartOut = showLiveOverlay
+                          ? liveSim?.snapshot?.partOutputs?.[node.id]?.[pin.name]
+                          : undefined;
                         return (
                           <g key={`out-${pin.name}`}>
                             <text
@@ -2462,7 +3272,15 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                                 port,
                                 dims.width,
                                 py,
-                                pin.width > 1 ? '#f59e0b' : '#34d399',
+                                livePartOut
+                                  ? livePartOut.value !== 0
+                                    ? pin.width === 1
+                                      ? '#10b981'
+                                      : '#38bdf8'
+                                    : '#475569'
+                                  : pin.width > 1
+                                    ? '#f59e0b'
+                                    : '#34d399',
                                 5.5
                               )}
                           </g>
@@ -2472,7 +3290,22 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                   );
                 })}
 
-                {/* Active Pending Wire Preview (always on top) */}
+                {/* Translucent Marquee Box Selection Overlay */}
+                {marqueeBox && (
+                  <rect
+                    x={Math.min(marqueeBox.x1, marqueeBox.x2)}
+                    y={Math.min(marqueeBox.y1, marqueeBox.y2)}
+                    width={Math.abs(marqueeBox.x2 - marqueeBox.x1)}
+                    height={Math.abs(marqueeBox.y2 - marqueeBox.y1)}
+                    fill="rgba(16, 185, 129, 0.14)"
+                    stroke="#34d399"
+                    strokeWidth={1.5 / zoom}
+                    strokeDasharray={`${5 / zoom} ${3 / zoom}`}
+                    pointerEvents="none"
+                  />
+                )}
+
+                {/* Active Pending Wire Preview */}
                 {pendingWire && previewWirePath && (
                   <g pointerEvents="none">
                     <path
@@ -2496,13 +3329,65 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
             {/* Helpful Canvas Hint Bar */}
             <div className="pointer-events-none absolute right-2 bottom-2 rounded bg-slate-900/85 px-2.5 py-1 text-[10px] text-slate-400">
-              Drag IN/OUT terminals &amp; gates freely · Drag or click ports to wire · Scroll to zoom · Esc cancels · Del removes
+              Drag/click ports to wire · Shift+Click or Shift+Drag to multi-select · Click IN pills to toggle · Scroll to zoom
             </div>
 
             {/* Inline Toast */}
             {toast && (
               <div className="absolute top-3 left-1/2 z-20 -translate-x-1/2 rounded-lg border border-amber-500/50 bg-slate-900/95 px-3.5 py-2 text-xs text-amber-200 shadow-xl">
                 {toast}
+              </div>
+            )}
+
+            {/* Inline Multi-Bit Live Bus Input Popover */}
+            {liveBusPrompt && (
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                style={{ left: liveBusPrompt.anchorX, top: liveBusPrompt.anchorY }}
+                className="absolute z-30 w-64 max-w-[calc(100%-24px)] space-y-2 rounded-xl border border-sky-500/50 bg-slate-900 p-3 text-xs shadow-2xl"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-mono-code font-semibold text-sky-300">
+                    Set {liveBusPrompt.pinName}[{liveBusPrompt.width}]
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setLiveBusPrompt(null)}
+                    className="text-slate-400 hover:text-slate-200"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  autoFocus
+                  value={liveBusPrompt.draft}
+                  onChange={(e) =>
+                    setLiveBusPrompt((p) => (p ? { ...p, draft: e.target.value } : null))
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleCommitLiveBusInput();
+                    if (e.key === 'Escape') setLiveBusPrompt(null);
+                  }}
+                  placeholder="dec, 0x..., or 0b..."
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono-code text-slate-100 focus:border-sky-500 focus:outline-none"
+                />
+                <div className="flex justify-end gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setLiveBusPrompt(null)}
+                    className="rounded border border-slate-700 px-2 py-1 text-slate-300"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCommitLiveBusInput}
+                    className="rounded bg-sky-600 px-2.5 py-1 font-semibold text-white hover:bg-sky-500"
+                  >
+                    Apply
+                  </button>
+                </div>
               </div>
             )}
 

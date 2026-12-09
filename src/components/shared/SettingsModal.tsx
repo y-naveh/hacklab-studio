@@ -1,4 +1,4 @@
-import { Package, Settings, Trash2, Upload, X } from 'lucide-react';
+import { Download, HardDriveDownload, Package, Settings, Trash2, Upload, X } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { HackLabDevPack } from '../../core/devPack/schema';
 import { NumberFormat } from '../../core/hdl/types';
@@ -17,6 +17,11 @@ interface SettingsModalProps {
   onRemovePack: (clearProgress: boolean) => Promise<void>;
   packError: string | null;
   packNotice: string | null;
+  savedProgressCount: number;
+  onExportProgress: () => Promise<void>;
+  onImportProgressFile: (file: File, mode: 'merge' | 'replace') => Promise<void>;
+  progressError: string | null;
+  progressNotice: string | null;
   onClose: () => void;
 }
 
@@ -28,10 +33,17 @@ export function SettingsModal({
   onRemovePack,
   packError,
   packNotice,
+  savedProgressCount,
+  onExportProgress,
+  onImportProgressFile,
+  progressError,
+  progressNotice,
   onClose,
 }: SettingsModalProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const progressInputRef = useRef<HTMLInputElement | null>(null);
   const [clearProgressOnRemove, setClearProgressOnRemove] = useState(false);
+  const [progressImportMode, setProgressImportMode] = useState<'merge' | 'replace'>('merge');
   const [busy, setBusy] = useState(false);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -46,6 +58,27 @@ export function SettingsModal({
     }
   };
 
+  const handleProgressFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBusy(true);
+    try {
+      await onImportProgressFile(file, progressImportMode);
+    } finally {
+      setBusy(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleExportProgressClick = async () => {
+    setBusy(true);
+    try {
+      await onExportProgress();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRemove = async () => {
     setBusy(true);
     try {
@@ -57,8 +90,8 @@ export function SettingsModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-lg overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
+      <div className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
+        <div className="flex shrink-0 items-center justify-between border-b border-slate-800 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <Settings className="h-5 w-5 text-emerald-400" />
             <h2 className="text-base font-semibold text-slate-100">Settings</h2>
@@ -72,7 +105,7 @@ export function SettingsModal({
           </button>
         </div>
 
-        <div className="space-y-5 p-5 text-sm">
+        <div className="space-y-5 overflow-y-auto p-5 text-sm">
           {/* Editor Preferences */}
           <section className="space-y-3">
             <h3 className="text-xs font-semibold tracking-wider text-slate-400 uppercase">
@@ -206,6 +239,92 @@ export function SettingsModal({
                     Remove Loaded Pack
                   </button>
                 </div>
+              </div>
+            )}
+          </section>
+
+          {/* Local Progress Backup & Restore (JSON) */}
+          <section className="space-y-3 border-t border-slate-800 pt-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <HardDriveDownload className="h-4 w-4 text-slate-400" />
+                <h3 className="text-xs font-semibold tracking-wider text-slate-400 uppercase">
+                  Progress Backup (JSON)
+                </h3>
+              </div>
+              <span className="font-mono-code text-[11px] text-slate-400">
+                {savedProgressCount} saved entr{savedProgressCount === 1 ? 'y' : 'ies'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-400">
+              Export or restore your locally stored solutions, medals, and scores as a portable JSON file.
+            </p>
+
+            <input
+              ref={progressInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={handleProgressFileChange}
+              className="hidden"
+            />
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleExportProgressClick}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-100 hover:border-sky-500/60 hover:bg-slate-700 disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5 text-sky-400" />
+                Export Progress (.json)
+              </button>
+
+              <div className="flex items-center gap-1.5">
+                <div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setProgressImportMode('merge')}
+                    className={`rounded-md px-2 py-1 font-medium transition ${
+                      progressImportMode === 'merge'
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Merge
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProgressImportMode('replace')}
+                    className={`rounded-md px-2 py-1 font-medium transition ${
+                      progressImportMode === 'replace'
+                        ? 'bg-amber-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Replace
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => progressInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-100 hover:border-emerald-500/60 hover:bg-slate-700 disabled:opacity-50"
+                >
+                  <Upload className="h-3.5 w-3.5 text-emerald-400" />
+                  Import Progress (.json)
+                </button>
+              </div>
+            </div>
+
+            {progressError && (
+              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-200">
+                {progressError}
+              </div>
+            )}
+            {progressNotice && (
+              <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
+                {progressNotice}
               </div>
             )}
           </section>

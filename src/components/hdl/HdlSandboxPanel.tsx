@@ -1,46 +1,36 @@
-import { Clock, Cpu, FastForward, Play, RotateCcw, Zap } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import {
+  Clock,
+  Cpu,
+  FastForward,
+  Pause,
+  Play,
+  RotateCcw,
+  StepForward,
+  Zap,
+} from 'lucide-react';
+import { useState } from 'react';
 import { formatBusValue } from '../../core/hdl/runner';
-import { ChipSimulator, compileHDL, CompileOptions } from '../../core/hdl/simulator';
 import { parseHdlIntLiteral } from '../../core/hdl/testParser';
-import { Diagnostic, NumberFormat, RomPreset } from '../../core/hdl/types';
+import { NumberFormat, RomPreset } from '../../core/hdl/types';
 import { KeyboardPad } from '../shared/KeyboardPad';
 import { ScreenCanvas } from '../shared/ScreenCanvas';
+import { HdlLiveSimController } from './useHdlLiveSim';
 
 interface HdlSandboxPanelProps {
-  source: string;
-  compileOptions?: CompileOptions;
+  liveSim: HdlLiveSimController;
   numberFormat: NumberFormat;
   romPresets?: RomPreset[];
 }
 
 export function HdlSandboxPanel({
-  source,
-  compileOptions,
+  liveSim,
   numberFormat,
   romPresets,
 }: HdlSandboxPanelProps) {
-  const simRef = useRef<ChipSimulator | null>(null);
-  const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
-  const [version, setVersion] = useState(0);
   const [runCyclesCount, setRunCyclesCount] = useState('10');
   const [ramOffset, setRamOffset] = useState(0);
-  const [activeKey, setActiveKey] = useState(0);
 
-  useEffect(() => {
-    const res = compileHDL(source, compileOptions ?? {});
-    if (res.ok && res.simulator) {
-      simRef.current = res.simulator;
-      setDiagnostics([]);
-    } else {
-      simRef.current = null;
-      setDiagnostics(res.diagnostics);
-    }
-    setActiveKey(0);
-    setVersion((v) => v + 1);
-  }, [source, compileOptions]);
-
-  const sim = simRef.current;
+  const sim = liveSim.simulator;
 
   if (!sim) {
     return (
@@ -48,8 +38,11 @@ export function HdlSandboxPanel({
         <div className="font-semibold text-rose-300">
           Fix HDL errors to activate the live hardware sandbox:
         </div>
-        {diagnostics.map((d, i) => (
-          <div key={i} className="rounded border border-rose-500/30 bg-rose-500/10 p-2 font-mono-code text-rose-200">
+        {liveSim.diagnostics.map((d, i) => (
+          <div
+            key={i}
+            className="rounded border border-rose-500/30 bg-rose-500/10 p-2 font-mono-code text-rose-200"
+          >
             Line {d.line}:{d.col} — {d.message}
           </div>
         ))}
@@ -64,36 +57,112 @@ export function HdlSandboxPanel({
   const scrBuf = sim.getScreenBuffer();
 
   const applyRomPreset = (preset: RomPreset) => {
-    sim.reset();
-    sim.loadRom(preset.program);
-    if (preset.initialRam) {
-      for (const [k, v] of Object.entries(preset.initialRam)) {
-        sim.setRam(Number(k), v);
-      }
-    }
-    if (preset.initialKeyboard !== undefined) {
-      sim.setKeyboard(preset.initialKeyboard);
-      setActiveKey(preset.initialKeyboard);
-    }
+    liveSim.loadRomPreset(preset);
     if (preset.recommendedCycles) {
       setRunCyclesCount(String(preset.recommendedCycles));
     }
-    setVersion((v) => v + 1);
   };
 
   return (
     <div className="space-y-3 overflow-y-auto p-3 text-xs">
+      {/* Synchronized Step-Through-Tests Bar */}
+      {liveSim.testSteps.length > 0 && (
+        <div className="space-y-2 rounded-lg border border-sky-500/30 bg-sky-500/10 p-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-semibold text-sky-300">Test Stepper</span>
+              <button
+                type="button"
+                disabled={liveSim.currentStepIndex >= liveSim.testSteps.length - 1}
+                onClick={liveSim.stepNextTest}
+                className="inline-flex items-center gap-1 rounded border border-sky-500/50 bg-sky-600/30 px-2.5 py-1 font-medium text-sky-100 hover:bg-sky-600/45 disabled:opacity-40"
+              >
+                <StepForward className="h-3 w-3" />
+                Step {Math.max(0, liveSim.currentStepIndex + 1)}/{liveSim.testSteps.length}
+              </button>
+              {liveSim.isPlaying ? (
+                <button
+                  type="button"
+                  onClick={liveSim.pauseTestStepper}
+                  className="inline-flex items-center gap-1 rounded bg-amber-600 px-2.5 py-1 font-medium text-white hover:bg-amber-500"
+                >
+                  <Pause className="h-3 w-3" /> Pause
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={liveSim.playTestStepper}
+                  className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-500"
+                >
+                  <Play className="h-3 w-3" /> Play
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={liveSim.currentStepIndex < 0}
+                onClick={liveSim.resetTestStepper}
+                title="Reset test stepper to t=0"
+                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-300 hover:bg-slate-700 disabled:opacity-40"
+              >
+                <RotateCcw className="h-3 w-3" /> Reset
+              </button>
+            </div>
+
+            {liveSim.currentStepIndex >= 0 && liveSim.lastStepStatus !== 'idle' && (
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono-code text-[11px] font-semibold ${
+                  liveSim.lastStepStatus === 'pass'
+                    ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200'
+                    : 'border-rose-500/50 bg-rose-500/20 text-rose-200'
+                }`}
+              >
+                {liveSim.lastStepLabel && (
+                  <span className="font-sans font-normal text-slate-200">
+                    {liveSim.lastStepLabel}
+                  </span>
+                )}
+                <span>{liveSim.lastStepStatus === 'pass' ? 'PASS' : 'FAIL'}</span>
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-400">Pace:</span>
+              <input
+                type="range"
+                min={250}
+                max={1200}
+                step={50}
+                value={liveSim.playSpeedMs}
+                onChange={(e) => liveSim.setPlaySpeedMs(Number(e.target.value))}
+                className="w-24 accent-sky-400"
+              />
+              <span className="font-mono-code text-[10px] text-slate-400">
+                {liveSim.playSpeedMs}ms/step
+              </span>
+            </div>
+            <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-300">
+              <input
+                type="checkbox"
+                checked={liveSim.pauseOnFail}
+                onChange={(e) => liveSim.setPauseOnFail(e.target.checked)}
+                className="accent-rose-500"
+              />
+              Pause on fail
+            </label>
+          </div>
+        </div>
+      )}
+
       {/* Clock & Control Bar */}
       <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/80 p-2">
         <span className="rounded bg-slate-950 px-2 py-1 font-mono-code text-emerald-300">
-          t = {sim.timeLabel}
+          t = {liveSim.snapshot?.timeLabel ?? sim.timeLabel}
         </span>
         <button
           type="button"
-          onClick={() => {
-            sim.eval();
-            setVersion((v) => v + 1);
-          }}
+          onClick={liveSim.eval}
           className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
         >
           <Zap className="h-3 w-3 text-amber-400" />
@@ -101,10 +170,7 @@ export function HdlSandboxPanel({
         </button>
         <button
           type="button"
-          onClick={() => {
-            sim.tick();
-            setVersion((v) => v + 1);
-          }}
+          onClick={liveSim.tick}
           className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
         >
           <Clock className="h-3 w-3 text-sky-400" />
@@ -112,10 +178,7 @@ export function HdlSandboxPanel({
         </button>
         <button
           type="button"
-          onClick={() => {
-            sim.tock();
-            setVersion((v) => v + 1);
-          }}
+          onClick={liveSim.tock}
           className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
         >
           <Clock className="h-3 w-3 text-violet-400" />
@@ -123,10 +186,7 @@ export function HdlSandboxPanel({
         </button>
         <button
           type="button"
-          onClick={() => {
-            sim.tickTock();
-            setVersion((v) => v + 1);
-          }}
+          onClick={liveSim.tickTock}
           className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-500"
         >
           <Play className="h-3 w-3" />
@@ -144,11 +204,7 @@ export function HdlSandboxPanel({
           />
           <button
             type="button"
-            onClick={() => {
-              const n = Math.max(1, Math.min(50000, Number(runCyclesCount) || 1));
-              sim.runCycles(n);
-              setVersion((v) => v + 1);
-            }}
+            onClick={() => liveSim.runCycles(Number(runCyclesCount) || 1)}
             className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-1 text-sky-300 hover:bg-sky-500/25"
           >
             <FastForward className="h-3 w-3" />
@@ -158,11 +214,7 @@ export function HdlSandboxPanel({
 
         <button
           type="button"
-          onClick={() => {
-            sim.reset();
-            setActiveKey(0);
-            setVersion((v) => v + 1);
-          }}
+          onClick={liveSim.reset}
           className="ml-auto inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-300 hover:bg-slate-700"
         >
           <RotateCcw className="h-3 w-3" />
@@ -207,11 +259,7 @@ export function HdlSandboxPanel({
                   {pin.width === 1 ? (
                     <button
                       type="button"
-                      onClick={() => {
-                        sim.setInput(pin.name, val ? 0 : 1);
-                        sim.eval();
-                        setVersion((v) => v + 1);
-                      }}
+                      onClick={() => liveSim.setInput(pin.name, val ? 0 : 1)}
                       className={`w-14 rounded border px-2 py-0.5 font-mono-code font-bold transition ${
                         val
                           ? 'border-emerald-400 bg-emerald-500/25 text-emerald-200'
@@ -224,13 +272,11 @@ export function HdlSandboxPanel({
                     <input
                       type="text"
                       defaultValue={formatBusValue(val, pin.width, numberFormat)}
-                      key={`${pin.name}-${numberFormat}-${version}`}
+                      key={`${pin.name}-${numberFormat}-${liveSim.version}`}
                       onBlur={(e) => {
                         const parsed = parseHdlIntLiteral(e.target.value);
                         if (parsed.ok) {
-                          sim.setInput(pin.name, parsed.value);
-                          sim.eval();
-                          setVersion((v) => v + 1);
+                          liveSim.setInput(pin.name, parsed.value);
                         }
                       }}
                       onKeyDown={(e) => {
@@ -252,15 +298,31 @@ export function HdlSandboxPanel({
           ) : (
             sim.outputs.map((pin) => {
               const val = sim.getOutput(pin.name);
+              const check = liveSim.outputChecks[pin.name];
               return (
                 <div key={pin.name} className="flex items-center justify-between gap-2">
                   <span className="font-mono-code text-slate-200">
                     {pin.name}
                     {pin.width > 1 && <span className="text-slate-500">[{pin.width}]</span>}
                   </span>
-                  <span className="rounded bg-slate-950 px-2 py-0.5 font-mono-code text-emerald-300">
-                    {formatBusValue(val, pin.width, numberFormat)}
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={`rounded border px-2 py-0.5 font-mono-code ${
+                        check
+                          ? check.pass
+                            ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-200'
+                            : 'border-rose-500/60 bg-rose-500/20 text-rose-200'
+                          : 'border-transparent bg-slate-950 text-emerald-300'
+                      }`}
+                    >
+                      {formatBusValue(val, pin.width, numberFormat)}
+                    </span>
+                    {check && !check.pass && check.expected !== '*' && (
+                      <span className="font-mono-code text-[10px] text-rose-300">
+                        exp {formatBusValue(check.expected, pin.width, numberFormat)}
+                      </span>
+                    )}
+                  </div>
                 </div>
               );
             })
@@ -315,19 +377,12 @@ export function HdlSandboxPanel({
       {scrBuf && (
         <div className="space-y-1.5">
           <div className="font-semibold text-slate-300">512×256 Monochrome Screen</div>
-          <ScreenCanvas buffer={scrBuf} version={version} />
+          <ScreenCanvas buffer={scrBuf} version={liveSim.version} />
         </div>
       )}
 
       {peripherals.hasKeyboard && (
-        <KeyboardPad
-          activeKey={activeKey}
-          onKeyChange={(code) => {
-            setActiveKey(code);
-            sim.setKeyboard(code);
-            setVersion((v) => v + 1);
-          }}
-        />
+        <KeyboardPad activeKey={liveSim.activeKey} onKeyChange={liveSim.setKeyboard} />
       )}
 
       {ramBuf && (
@@ -367,8 +422,7 @@ export function HdlSandboxPanel({
                     onChange={(e) => {
                       const n = Number(e.target.value);
                       if (Number.isFinite(n)) {
-                        sim.setRam(addr, n);
-                        setVersion((v) => v + 1);
+                        liveSim.setRam(addr, n);
                       }
                     }}
                     className="w-20 bg-transparent text-right text-slate-200 focus:bg-slate-900 focus:outline-none"

@@ -47,6 +47,7 @@ import { HdlResultsPanel } from './HdlResultsPanel';
 import { HdlSandboxPanel } from './HdlSandboxPanel';
 import { HdlSchematicEditor } from './HdlSchematicEditor';
 import { HdlTestStepModal } from './HdlTestStepModal';
+import { useHdlLiveSim } from './useHdlLiveSim';
 import { ResizableSplitPane, useStoredCollapsed } from '../shared/ResizableSplitPane';
 
 const STORAGE_HDL_CODE = 'hacklab.vanilla.hdl.code';
@@ -211,6 +212,13 @@ export function HdlWorkbench({
     }),
     [testFormat, suite.chipName, suite.allowedParts, suite.maxPartInstances, customChips]
   );
+
+  const sandboxCompileOptions = useMemo(() => ({ customChips }), [customChips]);
+  const liveSim = useHdlLiveSim({
+    source: code,
+    compileOptions: sandboxCompileOptions,
+    testSteps: suite.steps,
+  });
 
   const liveCompileStatus = useMemo(() => {
     const res = compileHDL(code, hdlEditorConfig);
@@ -523,6 +531,8 @@ export function HdlWorkbench({
               maxPartInstances={testFormat === 'custom' ? suite.maxPartInstances : undefined}
               customChips={customChips}
               compileStatus={liveCompileStatus}
+              liveSim={liveSim}
+              numberFormat={numberFormat}
             />
           ) : (
             <CodeEditor
@@ -912,11 +922,7 @@ export function HdlWorkbench({
           )}
 
           {rightTab === 'sandbox' && (
-            <HdlSandboxPanel
-              source={code}
-              compileOptions={{ customChips }}
-              numberFormat={numberFormat}
-            />
+            <HdlSandboxPanel liveSim={liveSim} numberFormat={numberFormat} />
           )}
         </div>
           </div>

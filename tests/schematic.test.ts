@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { VANILLA_HDL_SAMPLE_CODE } from '../src/core/hdl/samples';
 import {
   autoLayoutSchematic,
+  evaluateSchematicEdgeSignals,
   extractGraphPinPositions,
   hdlToSchematic,
   SchematicGraph,
@@ -282,5 +283,107 @@ describe('Bidirectional HDL <-> Schematic Compiler', () => {
     expect(resetGraph.inPositions!.a.x).toBeLessThan(resetGraph.nodes[0].x);
     expect(resetGraph.outPositions!.out.x).toBeGreaterThan(resetGraph.nodes[0].x);
     expect(schematicToHdl(resetGraph)).toBe(hdlBeforeMove);
+  });
+
+  it('evaluates live edge signals for 1-bit wires, multi-bit slices, true/false constants, and clocked tick/tock transitions', () => {
+    // 1. 1-bit wires on synthetic DemoGate
+    const demoParsed = hdlToSchematic(VANILLA_HDL_SAMPLE_CODE);
+    expect(demoParsed.ok).toBe(true);
+    if (!demoParsed.ok) return;
+    const demoSim = compileHDL(VANILLA_HDL_SAMPLE_CODE).simulator!;
+    demoSim.setInput('a', 1);
+    demoSim.setInput('b', 0);
+    demoSim.eval();
+
+    const sig1 = evaluateSchematicEdgeSignals(demoParsed.graph, demoSim.getLiveSignalSnapshot());
+    const edgeA = demoParsed.graph.edges.find(
+      (e) => e.source.kind === 'chipIn' && e.source.pin === 'a'
+    )!;
+    const edgeB = demoParsed.graph.edges.find(
+      (e) => e.source.kind === 'chipIn' && e.source.pin === 'b'
+    )!;
+    const edgeOut = demoParsed.graph.edges.find((e) => e.target.kind === 'chipOut')!;
+
+    expect(sig1[edgeA.id]).toEqual({ value: 1, width: 1, isHigh: true });
+    expect(sig1[edgeB.id]).toEqual({ value: 0, width: 1, isHigh: false });
+    expect(sig1[edgeOut.id]).toEqual({ value: 1, width: 1, isHigh: true });
+
+    demoSim.setInput('b', 1);
+    demoSim.eval();
+    const sig2 = evaluateSchematicEdgeSignals(demoParsed.graph, demoSim.getLiveSignalSnapshot());
+    expect(sig2[edgeB.id]).toEqual({ value: 1, width: 1, isHigh: true });
+    expect(sig2[edgeOut.id]).toEqual({ value: 0, width: 1, isHigh: false });
+
+    // 2. Multi-bit slices, true/false constants, and internal wires on synthetic SliceConstProbe
+    const sliceSrc = `
+      CHIP SliceConstProbe {
+        IN bus[16];
+        OUT msbOut, lowByte[8];
+        PARTS:
+        Nand(a=bus[15], b=true, out=invMsb);
+        Nand(a=invMsb, b=false, out=msbOut);
+        Not16(in=bus, out[0..7]=lowByte);
+      }
+    `;
+    const sliceParsed = hdlToSchematic(sliceSrc);
+    expect(sliceParsed.ok).toBe(true);
+    if (!sliceParsed.ok) return;
+    const sliceSim = compileHDL(sliceSrc).simulator!;
+    sliceSim.setInput('bus', 0x80f0);
+    sliceSim.eval();
+
+    const sliceSigs = evaluateSchematicEdgeSignals(
+      sliceParsed.graph,
+      sliceSim.getLiveSignalSnapshot()
+    );
+    const busMsbEdge = sliceParsed.graph.edges.find(
+      (e) => e.source.kind === 'chipIn' && e.source.pin === 'bus' && e.source.slice?.start === 15
+    )!;
+    const constTrueEdge = sliceParsed.graph.edges.find(
+      (e) => e.source.kind === 'const' && e.source.value === 'true'
+    )!;
+    const constFalseEdge = sliceParsed.graph.edges.find(
+      (e) => e.source.kind === 'const' && e.source.value === 'false'
+    )!;
+    const internalEdge = sliceParsed.graph.edges.find((e) => e.wireName === 'invMsb')!;
+    const lowByteEdge = sliceParsed.graph.edges.find(
+      (e) => e.target.kind === 'chipOut' && e.target.pin === 'lowByte'
+    )!;
+
+    expect(sliceSigs[busMsbEdge.id]).toEqual({ value: 1, width: 1, isHigh: true });
+    expect(sliceSigs[constTrueEdge.id]).toEqual({ value: 1, width: 1, isHigh: true });
+    expect(sliceSigs[constFalseEdge.id]).toEqual({ value: 0, width: 1, isHigh: false });
+    expect(sliceSigs[internalEdge.id]).toEqual({ value: 0, width: 1, isHigh: false });
+    expect(sliceSigs[lowByteEdge.id]).toEqual({ value: 0x0f, width: 8, isHigh: true });
+
+    // 3. Clocked Tick / Tock transitions on synthetic DelayBit
+    const delaySrc = `
+      CHIP DelayBit {
+        IN in;
+        OUT out;
+        PARTS:
+        DFF(in=in, out=out);
+      }
+    `;
+    const delayParsed = hdlToSchematic(delaySrc);
+    expect(delayParsed.ok).toBe(true);
+    if (!delayParsed.ok) return;
+    const delaySim = compileHDL(delaySrc).simulator!;
+    const inEdge = delayParsed.graph.edges.find((e) => e.source.kind === 'chipIn')!;
+    const outEdge = delayParsed.graph.edges.find((e) => e.target.kind === 'chipOut')!;
+
+    delaySim.setInput('in', 1);
+    delaySim.tick();
+    const tickSnap = delaySim.getLiveSignalSnapshot();
+    expect(tickSnap.timeLabel).toBe('0+');
+    const tickSigs = evaluateSchematicEdgeSignals(delayParsed.graph, tickSnap);
+    expect(tickSigs[inEdge.id]).toEqual({ value: 1, width: 1, isHigh: true });
+    expect(tickSigs[outEdge.id]).toEqual({ value: 0, width: 1, isHigh: false });
+
+    delaySim.tock();
+    const tockSnap = delaySim.getLiveSignalSnapshot();
+    expect(tockSnap.timeLabel).toBe('1');
+    const tockSigs = evaluateSchematicEdgeSignals(delayParsed.graph, tockSnap);
+    expect(tockSigs[outEdge.id]).toEqual({ value: 1, width: 1, isHigh: true });
   });
 });

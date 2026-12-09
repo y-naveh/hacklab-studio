@@ -1,7 +1,23 @@
-import { FastForward, Pause, Play, RotateCcw, StepForward } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { assemble, AssembleResult } from '../../core/asm/assembler';
-import { HackCPU, KBD_ADDRESS, MAX_RAM_ADDRESS, SCREEN_BASE } from '../../core/asm/cpu';
+import {
+  CircleDot,
+  FastForward,
+  FlaskConical,
+  Pause,
+  Play,
+  RotateCcw,
+  StepForward,
+  X,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { assemble, AssembledInstruction, AssembleResult } from '../../core/asm/assembler';
+import {
+  HackCPU,
+  KBD_ADDRESS,
+  MAX_RAM_ADDRESS,
+  SCREEN_BASE,
+  StepResult,
+} from '../../core/asm/cpu';
+import { expandMemoryMap, RamMap, TestCase } from '../../core/asm/testParser';
 import { KeyboardPad } from '../shared/KeyboardPad';
 import { ScreenCanvas } from '../shared/ScreenCanvas';
 
@@ -10,10 +26,24 @@ interface AsmDebuggerPanelProps {
   initialRam?: Record<number, number>;
   defaultRamJump?: number;
   onActivePcLineChange?: (line: number | null) => void;
+  breakpointLines?: ReadonlySet<number>;
+  onToggleBreakpointLine?: (line: number) => void;
+  onClearBreakpoints?: () => void;
+  debugTestCases?: TestCase[];
 }
+
+interface ChangedRegsState {
+  A: boolean;
+  D: boolean;
+  M: boolean;
+  PC: boolean;
+}
+
+const NO_CHANGED_REGS: ChangedRegsState = { A: false, D: false, M: false, PC: false };
 
 const QUICK_JUMPS = [
   { label: 'R0', addr: 0 },
+  { label: '16', addr: 16 },
   { label: '100', addr: 100 },
   { label: '200', addr: 200 },
   { label: '300', addr: 300 },
@@ -21,11 +51,109 @@ const QUICK_JUMPS = [
   { label: 'KBD', addr: KBD_ADDRESS },
 ];
 
+function formatRamCellLabel(addr: number, addrToVarName: Record<number, string>): string {
+  if (addr <= 15) return `R${addr} (${addr})`;
+  if (addr === KBD_ADDRESS) return `KBD (${KBD_ADDRESS})`;
+  const varName = addrToVarName[addr];
+  if (varName) return `${addr}(${varName})`;
+  return String(addr);
+}
+
+function formatTraceRamAddr(addr: number, addrToVarName: Record<number, string>): string {
+  if (addr <= 15) return `R${addr}`;
+  if (addr === KBD_ADDRESS) return 'KBD';
+  const varName = addrToVarName[addr];
+  if (varName) return `${addr}(${varName})`;
+  return String(addr);
+}
+
+function formatPhaseInSummary(inMap?: RamMap): string {
+  if (!inMap) return 'no input changes';
+  const entries = Object.entries(inMap);
+  if (entries.length === 0) return 'no input changes';
+  return entries
+    .slice(0, 3)
+    .map(([k, v]) => `${k}=${Array.isArray(v) ? `[${v.length}]` : v}`)
+    .join(', ');
+}
+
+function describeExecutedStep(
+  ins: AssembledInstruction | undefined,
+  cpu: HackCPU,
+  stepRes: StepResult,
+  addrToVarName: Record<number, string>,
+  pcToLabel: Record<number, string>
+): string {
+  if (!ins) {
+    return `PC ${stepRes.pcBefore} → PC ${stepRes.pcAfter}`;
+  }
+
+  if (ins.kind === 'A') {
+    const val = ins.aValue ?? cpu.A;
+    if (ins.aSymbol) {
+      if (ins.aIsLabel) {
+        return `PC ${ins.romAddress}: ${ins.rawText} → A ← ${val} (label ${ins.aSymbol})`;
+      }
+      const varTag = addrToVarName[val] ? ` (${val}(${addrToVarName[val]}))` : '';
+      return `PC ${ins.romAddress}: ${ins.rawText} → A ← ${val}${varTag}`;
+    }
+    return `PC ${ins.romAddress}: ${ins.rawText} → A ← ${val}`;
+  }
+
+  const effects: string[] = [];
+  if (ins.dest?.includes('M') && cpu.lastWrittenRamAddr >= 0) {
+    const wAddr = cpu.lastWrittenRamAddr;
+    effects.push(`RAM[${formatTraceRamAddr(wAddr, addrToVarName)}] = ${cpu.ram[wAddr]}`);
+  }
+  if (ins.dest?.includes('D')) {
+    effects.push(`D = ${cpu.D}`);
+  }
+  if (ins.dest?.includes('A')) {
+    effects.push(`A = ${cpu.A}`);
+  }
+  if (stepRes.jumped) {
+    const lbl = pcToLabel[stepRes.pcAfter];
+    effects.push(`jumped to PC ${stepRes.pcAfter}${lbl ? ` (${lbl})` : ''}`);
+  } else if (stepRes.hasJump) {
+    effects.push(`no jump → PC ${stepRes.pcAfter}`);
+  }
+
+  const detail = effects.length > 0 ? effects.join(', ') : `PC → ${stepRes.pcAfter}`;
+  return `PC ${ins.romAddress}: ${ins.rawText} → ${detail}`;
+}
+
+function describeNextInstruction(
+  pc: number,
+  assembled: AssembleResult,
+  addrToVarName: Record<number, string>,
+  pcToLabel: Record<number, string>
+): string {
+  if (!assembled.ok) return 'Fix assembly errors to step';
+  if (pc < 0 || pc >= assembled.instructions.length) {
+    return `End of ROM (PC=${pc})`;
+  }
+  const ins = assembled.instructions[pc];
+  const lblPrefix = pcToLabel[pc] ? `(${pcToLabel[pc]}) ` : '';
+  if (ins.kind === 'A') {
+    const val = ins.aValue ?? 0;
+    const extra =
+      ins.aSymbol && !ins.aIsLabel && addrToVarName[val]
+        ? `A ← ${val}(${addrToVarName[val]})`
+        : `A ← ${val}`;
+    return `PC ${pc}: ${lblPrefix}${ins.rawText} (${extra})`;
+  }
+  return `PC ${pc}: ${lblPrefix}${ins.rawText}`;
+}
+
 export function AsmDebuggerPanel({
   source,
   initialRam,
   defaultRamJump = 0,
   onActivePcLineChange,
+  breakpointLines,
+  onToggleBreakpointLine,
+  onClearBreakpoints,
+  debugTestCases = [],
 }: AsmDebuggerPanelProps) {
   const cpuRef = useRef<HackCPU>(new HackCPU());
   const [assembled, setAssembled] = useState<AssembleResult>(() => assemble(source));
@@ -37,6 +165,118 @@ export function AsmDebuggerPanel({
   const [tickVersion, setTickVersion] = useState(0);
   const [subTab, setSubTab] = useState<'ram' | 'rom' | 'screen'>('ram');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [statusKind, setStatusKind] = useState<'info' | 'breakpoint' | 'error'>('info');
+  const [lastStepTrace, setLastStepTrace] = useState<string | null>(null);
+  const [changedRegs, setChangedRegs] = useState<ChangedRegsState>(NO_CHANGED_REGS);
+
+  // Local breakpoint fallback when not controlled by parent
+  const [internalBpLines, setInternalBpLines] = useState<Set<number>>(() => new Set());
+  const effectiveBpLines = breakpointLines ?? internalBpLines;
+
+  // Test case loader state
+  const [selectedTestId, setSelectedTestId] = useState<string>('');
+  const [phaseIndex, setPhaseIndex] = useState(0);
+
+  const selectedTest = useMemo(
+    () => debugTestCases.find((tc) => tc.id === selectedTestId) ?? null,
+    [debugTestCases, selectedTestId]
+  );
+
+  // Clear selectedTestId if test list changes and no longer contains it
+  useEffect(() => {
+    if (selectedTestId && !debugTestCases.some((tc) => tc.id === selectedTestId)) {
+      setSelectedTestId('');
+      setPhaseIndex(0);
+    }
+  }, [debugTestCases, selectedTestId]);
+
+  const addrToVarName = useMemo(() => {
+    const map: Record<number, string> = {};
+    for (const v of assembled.variables) {
+      map[v.address] = v.name;
+    }
+    return map;
+  }, [assembled.variables]);
+
+  const pcToLabel = useMemo(() => {
+    const map: Record<number, string> = {};
+    for (const [label, addr] of Object.entries(assembled.labels)) {
+      if (!(addr in map)) map[addr] = label;
+    }
+    return map;
+  }, [assembled.labels]);
+
+  // Map source line breakpoints -> ROM PC addresses (handles both instruction lines & label lines)
+  const romBreakpoints = useMemo(() => {
+    const set = new Set<number>();
+    if (!assembled.ok) return set;
+    const lineToLabelPc = new Map<number, number>();
+    for (const [lbl, ln] of Object.entries(assembled.labelLines)) {
+      const targetPc = assembled.labels[lbl];
+      if (targetPc !== undefined) lineToLabelPc.set(ln, targetPc);
+    }
+    for (const line of effectiveBpLines) {
+      const pc = assembled.lineToRom[line];
+      if (pc !== undefined) {
+        set.add(pc);
+      } else {
+        const labelPc = lineToLabelPc.get(line);
+        if (labelPc !== undefined && labelPc < assembled.rom.length) {
+          set.add(labelPc);
+        }
+      }
+    }
+    return set;
+  }, [assembled, effectiveBpLines]);
+
+  const romBreakpointsRef = useRef<ReadonlySet<number>>(romBreakpoints);
+  romBreakpointsRef.current = romBreakpoints;
+
+  const toggleBreakpointForLine = (line: number) => {
+    if (onToggleBreakpointLine) {
+      onToggleBreakpointLine(line);
+    } else {
+      setInternalBpLines((prev) => {
+        const next = new Set(prev);
+        if (next.has(line)) next.delete(line);
+        else next.add(line);
+        return next;
+      });
+    }
+  };
+
+  const toggleBreakpointForRom = (ins: AssembledInstruction) => {
+    const isCurrentlySet = romBreakpoints.has(ins.romAddress);
+    if (!isCurrentlySet) {
+      toggleBreakpointForLine(ins.sourceLine);
+      return;
+    }
+    // Remove every source line (instruction line or label line) currently mapping to this ROM PC
+    const linesToRemove = new Set<number>();
+    if (effectiveBpLines.has(ins.sourceLine)) {
+      linesToRemove.add(ins.sourceLine);
+    }
+    for (const [lbl, ln] of Object.entries(assembled.labelLines)) {
+      if (assembled.labels[lbl] === ins.romAddress && effectiveBpLines.has(ln)) {
+        linesToRemove.add(ln);
+      }
+    }
+    if (linesToRemove.size === 0) {
+      toggleBreakpointForLine(ins.sourceLine);
+      return;
+    }
+    for (const ln of linesToRemove) {
+      toggleBreakpointForLine(ln);
+    }
+  };
+
+  const handleClearAllBreakpoints = () => {
+    if (onClearBreakpoints) {
+      onClearBreakpoints();
+    } else {
+      setInternalBpLines(new Set());
+    }
+  };
 
   const syncPcLine = (asm: AssembleResult) => {
     const pc = cpuRef.current.PC;
@@ -47,27 +287,75 @@ export function AsmDebuggerPanel({
     }
   };
 
-  const resetCpu = (src = source) => {
+  const applyRamMap = (cpu: HackCPU, map?: RamMap): number | null => {
+    if (!map) return null;
+    const expanded = expandMemoryMap(map);
+    let kbdUpdated: number | null = null;
+    for (const cell of expanded.cells) {
+      cpu.writeRam(cell.address, cell.value);
+      if (cell.address === KBD_ADDRESS) kbdUpdated = cell.value;
+    }
+    for (const range of expanded.ranges) {
+      cpu.fillRamRange(range.startAddress, range.endAddress, range.value);
+      if (range.startAddress <= KBD_ADDRESS && range.endAddress >= KBD_ADDRESS) {
+        kbdUpdated = range.value;
+      }
+    }
+    return kbdUpdated;
+  };
+
+  const resetCpu = (src = source, testToLoad: TestCase | null = selectedTest) => {
     setRunningMode('idle');
     const res = assemble(src);
     setAssembled(res);
     const cpu = cpuRef.current;
     cpu.reset(res.ok ? res.rom : new Uint16Array(0));
-    if (initialRam) {
-      for (const [k, v] of Object.entries(initialRam)) {
-        const addr = Number(k);
-        if (addr >= 0 && addr <= MAX_RAM_ADDRESS) cpu.writeRam(addr, v);
+
+    let nextKey = 0;
+    if (testToLoad) {
+      const k1 = applyRamMap(cpu, testToLoad.in);
+      if (k1 !== null) nextKey = k1;
+      if (testToLoad.steps && testToLoad.steps.length > 0) {
+        const k2 = applyRamMap(cpu, testToLoad.steps[0].in);
+        if (k2 !== null) nextKey = k2;
       }
+      setPhaseIndex(0);
+      setActiveKey(nextKey);
+      cpu.setKey(nextKey);
+    } else {
+      if (initialRam) {
+        for (const [k, v] of Object.entries(initialRam)) {
+          const addr = Number(k);
+          if (addr >= 0 && addr <= MAX_RAM_ADDRESS) cpu.writeRam(addr, v);
+        }
+      }
+      setPhaseIndex(0);
+      cpu.setKey(activeKey);
     }
-    cpu.setKey(activeKey);
-    setStatusMsg(res.ok ? null : `Assembly error on line ${res.errors[0]?.line ?? 1}`);
+
+    setLastStepTrace(null);
+    setChangedRegs(NO_CHANGED_REGS);
+    if (!res.ok) {
+      setStatusKind('error');
+      setStatusMsg(`Assembly error on line ${res.errors[0]?.line ?? 1}`);
+    } else if (testToLoad) {
+      setStatusKind('info');
+      setStatusMsg(
+        testToLoad.steps && testToLoad.steps.length > 0
+          ? `Loaded test "${testToLoad.name}" — Phase 1/${testToLoad.steps.length} ready.`
+          : `Loaded test "${testToLoad.name}" into RAM.`
+      );
+    } else {
+      setStatusKind('info');
+      setStatusMsg(null);
+    }
     syncPcLine(res);
     setTickVersion((v) => v + 1);
   };
 
   // Re-assemble & reset when source changes
   useEffect(() => {
-    resetCpu(source);
+    resetCpu(source, selectedTest);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [source]);
 
@@ -76,7 +364,7 @@ export function AsmDebuggerPanel({
     setRamJumpInput(String(defaultRamJump));
   }, [defaultRamJump]);
 
-  // Run loop
+  // Run loop (supports live breakpoints in both Run and Fast Run)
   useEffect(() => {
     if (runningMode === 'idle' || !assembled.ok) return;
     let rafId = 0;
@@ -92,26 +380,78 @@ export function AsmDebuggerPanel({
           ? 25000
           : Math.max(1, Math.round((speedHz * dt) / 1000));
 
+      const beforeA = cpu.A;
+      const beforeD = cpu.D;
+      const beforeM = cpu.getM();
+      const beforePC = cpu.PC;
+      const singleIns = assembled.instructions[beforePC];
+
       const res = cpu.runBatch(batchSize, {
         stopOnHaltLoop: runningMode === 'normal',
         trackModified: true,
+        breakpoints: romBreakpointsRef.current,
       });
+
+      setChangedRegs({
+        A: cpu.A !== beforeA,
+        D: cpu.D !== beforeD,
+        M: cpu.getM() !== beforeM,
+        PC: cpu.PC !== beforePC,
+      });
+
+      if (res.steps === 1 && singleIns) {
+        const jumped =
+          singleIns.kind === 'C' && Boolean(singleIns.jump) && cpu.PC !== ((beforePC + 1) & 0x7fff);
+        setLastStepTrace(
+          describeExecutedStep(
+            singleIns,
+            cpu,
+            {
+              ok: true,
+              kind: singleIns.kind,
+              pcBefore: beforePC,
+              pcAfter: cpu.PC,
+              hasJump: singleIns.kind === 'C' && Boolean(singleIns.jump),
+              jumped,
+              writesDest: singleIns.kind === 'C' && Boolean(singleIns.dest),
+            },
+            addrToVarName,
+            pcToLabel
+          )
+        );
+      } else if (res.steps > 1) {
+        setLastStepTrace(
+          `Executed ${res.steps.toLocaleString()} cycles → PC ${cpu.PC} (total ${cpu.cycles.toLocaleString()})`
+        );
+      }
 
       syncPcLine(assembled);
       setTickVersion((v) => v + 1);
 
       if (res.stopped) {
+        if (res.reason === 'breakpoint') {
+          const bpLine = assembled.romToLine[cpu.PC];
+          setStatusKind('breakpoint');
+          setStatusMsg(
+            `Paused at breakpoint PC=${cpu.PC}${bpLine ? ` (line ${bpLine})` : ''}`
+          );
+          setRunningMode('idle');
+          return;
+        }
         if (res.reason === 'halt') {
+          setStatusKind('info');
           setStatusMsg(`Halted at PC=${cpu.PC} after ${cpu.cycles.toLocaleString()} cycles`);
           setRunningMode('idle');
           return;
         }
         if (res.reason === 'eof') {
+          setStatusKind('info');
           setStatusMsg(`Reached end of ROM (PC=${cpu.PC})`);
           setRunningMode('idle');
           return;
         }
         if (res.reason === 'error') {
+          setStatusKind('error');
           setStatusMsg(cpu.lastError ?? 'CPU runtime error');
           setRunningMode('idle');
           return;
@@ -123,14 +463,34 @@ export function AsmDebuggerPanel({
     rafId = requestAnimationFrame(frame);
     return () => cancelAnimationFrame(rafId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [runningMode, speedHz, assembled]);
+  }, [runningMode, speedHz, assembled, addrToVarName, pcToLabel]);
 
   const handleStep = () => {
     if (!assembled.ok) return;
     setRunningMode('idle');
-    const res = cpuRef.current.step(true);
-    if (!res.ok) setStatusMsg(res.error ?? 'Execution error');
-    else setStatusMsg(null);
+    const cpu = cpuRef.current;
+    const beforeA = cpu.A;
+    const beforeD = cpu.D;
+    const beforeM = cpu.getM();
+    const beforePC = cpu.PC;
+    const ins = assembled.instructions[beforePC];
+
+    const res = cpu.step(true);
+    setChangedRegs({
+      A: cpu.A !== beforeA,
+      D: cpu.D !== beforeD,
+      M: cpu.getM() !== beforeM,
+      PC: cpu.PC !== beforePC,
+    });
+
+    if (!res.ok) {
+      setStatusKind('error');
+      setStatusMsg(res.error ?? 'Execution error');
+    } else {
+      setStatusKind('info');
+      setStatusMsg(null);
+      setLastStepTrace(describeExecutedStep(ins, cpu, res, addrToVarName, pcToLabel));
+    }
     syncPcLine(assembled);
     setTickVersion((v) => v + 1);
   };
@@ -141,9 +501,39 @@ export function AsmDebuggerPanel({
     setTickVersion((v) => v + 1);
   };
 
+  const handleSelectDebugTest = (testId: string) => {
+    setSelectedTestId(testId);
+    const tc = debugTestCases.find((t) => t.id === testId) ?? null;
+    resetCpu(source, tc);
+    if (tc?.expectScreen || tc?.steps?.some((s) => s.expectScreen)) {
+      setSubTab('screen');
+    }
+  };
+
+  const handleApplyNextPhase = () => {
+    if (!selectedTest?.steps) return;
+    const nextIdx = phaseIndex + 1;
+    if (nextIdx >= selectedTest.steps.length) return;
+    const step = selectedTest.steps[nextIdx];
+    const cpu = cpuRef.current;
+    const kbdVal = applyRamMap(cpu, step.in);
+    if (kbdVal !== null) {
+      setActiveKey(kbdVal);
+      cpu.setKey(kbdVal);
+    }
+    setPhaseIndex(nextIdx);
+    setStatusKind('info');
+    setStatusMsg(
+      `Applied Phase ${nextIdx + 1}/${selectedTest.steps.length} IN (${formatPhaseInSummary(step.in)})${step.description ? ` — ${step.description}` : ''}`
+    );
+    setTickVersion((v) => v + 1);
+  };
+
   const cpu = cpuRef.current;
   const visibleRamRows = 24;
   const safeBase = Math.max(0, Math.min(MAX_RAM_ADDRESS - visibleRamRows + 1, ramBase));
+  const nextStepText = describeNextInstruction(cpu.PC, assembled, addrToVarName, pcToLabel);
+  const totalBpCount = romBreakpoints.size;
 
   return (
     <div className="flex h-full flex-col gap-2.5 overflow-y-auto p-3 text-xs">
@@ -164,7 +554,10 @@ export function AsmDebuggerPanel({
             <button
               type="button"
               disabled={!assembled.ok}
-              onClick={() => setRunningMode('normal')}
+              onClick={() => {
+                setStatusMsg(null);
+                setRunningMode('normal');
+              }}
               className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
             >
               <Play className="h-3.5 w-3.5" />
@@ -173,7 +566,10 @@ export function AsmDebuggerPanel({
             <button
               type="button"
               disabled={!assembled.ok}
-              onClick={() => setRunningMode('fast')}
+              onClick={() => {
+                setStatusMsg(null);
+                setRunningMode('fast');
+              }}
               className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 font-medium text-sky-300 hover:bg-sky-500/25 disabled:opacity-40"
             >
               <FastForward className="h-3.5 w-3.5" />
@@ -193,28 +589,97 @@ export function AsmDebuggerPanel({
 
         <button
           type="button"
-          onClick={() => resetCpu(source)}
+          onClick={() => resetCpu(source, selectedTest)}
           className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-300 hover:bg-slate-700"
         >
           <RotateCcw className="h-3.5 w-3.5" />
           Reset
         </button>
 
-        <div className="ml-auto flex items-center gap-1.5 text-[11px] text-slate-400">
-          <span>Speed</span>
-          <input
-            type="range"
-            min={2}
-            max={500}
-            value={speedHz}
-            onChange={(e) => setSpeedHz(Number(e.target.value))}
-            className="w-20 accent-emerald-500"
-          />
+        {totalBpCount > 0 && (
+          <button
+            type="button"
+            onClick={handleClearAllBreakpoints}
+            title="Clear all breakpoints"
+            className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/15 px-2 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
+          >
+            <CircleDot className="h-3 w-3 text-rose-400" />
+            Breakpoints ({totalBpCount}) · Clear
+            <X className="h-3 w-3" />
+          </button>
+        )}
+
+        <div className="ml-auto flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+          {debugTestCases.length > 0 && (
+            <div className="flex items-center gap-1">
+              <FlaskConical className="h-3.5 w-3.5 text-sky-400" />
+              <select
+                aria-label="Load Test into Debugger"
+                value={selectedTestId}
+                onChange={(e) => handleSelectDebugTest(e.target.value)}
+                className="max-w-[180px] rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-200 focus:border-sky-500 focus:outline-none"
+              >
+                <option value="">Load Test: Clean RAM</option>
+                {debugTestCases.map((tc, i) => (
+                  <option key={tc.id} value={tc.id}>
+                    #{i + 1}: {tc.name}
+                    {tc.steps && tc.steps.length > 0 ? ` (${tc.steps.length} phases)` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className="flex items-center gap-1.5">
+            <span>Speed</span>
+            <input
+              type="range"
+              min={2}
+              max={500}
+              value={speedHz}
+              onChange={(e) => setSpeedHz(Number(e.target.value))}
+              className="w-20 accent-emerald-500"
+            />
+          </div>
         </div>
       </div>
 
+      {/* Multi-Phase Test Step Bar */}
+      {selectedTest?.steps && selectedTest.steps.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[11px] text-sky-200">
+          <div className="min-w-0">
+            <span className="font-semibold text-sky-300">
+              Phase {phaseIndex + 1}/{selectedTest.steps.length}
+            </span>
+            {selectedTest.steps[phaseIndex]?.description && (
+              <span className="ml-1.5 text-slate-300">
+                — {selectedTest.steps[phaseIndex].description}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={phaseIndex + 1 >= selectedTest.steps.length}
+            onClick={handleApplyNextPhase}
+            className="shrink-0 rounded bg-sky-600 px-2.5 py-1 font-medium text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {phaseIndex + 1 < selectedTest.steps.length
+              ? `Apply Next Phase IN (${formatPhaseInSummary(selectedTest.steps[phaseIndex + 1]?.in)})`
+              : 'Final Phase Active'}
+          </button>
+        </div>
+      )}
+
       {statusMsg && (
-        <div className="rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+        <div
+          className={`rounded border px-2.5 py-1.5 text-[11px] ${
+            statusKind === 'error'
+              ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+              : statusKind === 'breakpoint'
+                ? 'border-amber-400/50 bg-amber-500/15 font-medium text-amber-200'
+                : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+          }`}
+        >
           {statusMsg}
         </div>
       )}
@@ -222,28 +687,110 @@ export function AsmDebuggerPanel({
       {/* Registers */}
       <div className="grid grid-cols-5 gap-1.5 font-mono-code">
         {[
-          { label: 'A', val: cpu.A },
-          { label: 'D', val: cpu.D },
-          { label: 'PC', val: cpu.PC },
-          { label: 'M', val: cpu.getM() },
-          { label: 'Cycles', val: cpu.cycles },
+          { label: 'A', val: cpu.A, changed: changedRegs.A },
+          { label: 'D', val: cpu.D, changed: changedRegs.D },
+          { label: 'PC', val: cpu.PC, changed: changedRegs.PC },
+          { label: 'M', val: cpu.getM(), changed: changedRegs.M },
+          { label: 'Cycles', val: cpu.cycles, changed: false },
         ].map((reg) => (
           <div
             key={reg.label}
-            className="rounded border border-slate-800 bg-slate-950/80 px-2 py-1.5 text-center"
+            className={`rounded border px-2 py-1.5 text-center transition-colors ${
+              reg.changed
+                ? 'border-amber-400/70 bg-amber-500/15 ring-1 ring-amber-400/30'
+                : 'border-slate-800 bg-slate-950/80'
+            }`}
           >
             <div className="text-[10px] text-slate-500">{reg.label}</div>
-            <div className="font-semibold text-emerald-300">{reg.val}</div>
+            <div className={`font-semibold ${reg.changed ? 'text-amber-200' : 'text-emerald-300'}`}>
+              {reg.val}
+            </div>
           </div>
         ))}
       </div>
+
+      {/* Live Step-by-Step Execution Trace Strip */}
+      <div className="space-y-0.5 rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1.5 font-mono-code text-[11px]">
+        <div className="flex items-baseline gap-1.5 truncate">
+          <span className="shrink-0 text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
+            Last
+          </span>
+          <span className="truncate text-slate-200">
+            {lastStepTrace ?? 'Ready — click Step, Run, or Fast Run'}
+          </span>
+        </div>
+        <div className="flex items-baseline gap-1.5 truncate">
+          <span className="shrink-0 text-[10px] font-semibold tracking-wider text-amber-400 uppercase">
+            Next
+          </span>
+          <span className="truncate text-amber-200">{nextStepText}</span>
+        </div>
+      </div>
+
+      {/* Variables Watch Pills (allocated from RAM[16]) */}
+      {assembled.variables.length > 0 && (
+        <div className="space-y-1.5 rounded-lg border border-slate-800 bg-slate-900/60 p-2">
+          <div className="flex items-center justify-between text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+            <span>Variables Watch ({assembled.variables.length})</span>
+            <span className="font-normal normal-case text-slate-500">
+              Click label to jump · Edit value inline
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-1.5 font-mono-code">
+            {assembled.variables.map((v) => {
+              const val = cpu.ram[v.address];
+              const isJustWritten = cpu.lastWrittenRamAddr === v.address;
+              const isModified = cpu.modifiedRam.has(v.address);
+              return (
+                <div
+                  key={v.address}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+                    isJustWritten
+                      ? 'border-emerald-400/80 bg-emerald-500/20 text-emerald-100 ring-1 ring-emerald-400/40'
+                      : isModified
+                        ? 'border-amber-500/40 bg-amber-500/10 text-slate-100'
+                        : 'border-slate-700/80 bg-slate-950/80 text-slate-200'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRamBase(v.address);
+                      setRamJumpInput(String(v.address));
+                      setSubTab('ram');
+                    }}
+                    title={`Jump RAM Inspector to RAM[${v.address}] (${v.name})`}
+                    className="font-semibold text-violet-300 hover:text-violet-200 hover:underline"
+                  >
+                    {v.address}({v.name})
+                  </button>
+                  <span className="text-slate-500">=</span>
+                  <input
+                    type="number"
+                    aria-label={`Value of ${v.address}(${v.name})`}
+                    value={val}
+                    onChange={(e) => {
+                      const n = Number(e.target.value);
+                      if (Number.isFinite(n)) {
+                        cpu.writeRam(v.address, n);
+                        setTickVersion((ver) => ver + 1);
+                      }
+                    }}
+                    className="w-16 rounded border border-transparent bg-transparent px-1 text-right text-emerald-300 hover:border-slate-700 focus:border-emerald-500 focus:bg-slate-900 focus:outline-none"
+                  />
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Inspector Sub-Tabs */}
       <div className="flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
         {(
           [
             ['ram', 'RAM Inspector'],
-            ['rom', `ROM (${assembled.rom.length})`],
+            ['rom', `ROM (${assembled.rom.length})${totalBpCount > 0 ? ` · ${totalBpCount} BP` : ''}`],
             ['screen', 'Screen & Keyboard'],
           ] as const
         ).map(([id, label]) => (
@@ -321,6 +868,7 @@ export function AsmDebuggerPanel({
                   const val = cpu.ram[addr];
                   const isModified = cpu.modifiedRam.has(addr);
                   const isLast = cpu.lastWrittenRamAddr === addr;
+                  const isVar = Boolean(addrToVarName[addr]);
                   return (
                     <tr
                       key={addr}
@@ -332,8 +880,12 @@ export function AsmDebuggerPanel({
                             : 'bg-slate-950/30'
                       }
                     >
-                      <td className="border-b border-slate-800/60 px-2 py-0.5 text-slate-400">
-                        {addr <= 15 ? `R${addr} (${addr})` : addr === KBD_ADDRESS ? 'KBD' : addr}
+                      <td
+                        className={`border-b border-slate-800/60 px-2 py-0.5 ${
+                          isVar ? 'font-semibold text-violet-300' : 'text-slate-400'
+                        }`}
+                      >
+                        {formatRamCellLabel(addr, addrToVarName)}
                       </td>
                       <td className="border-b border-slate-800/60 px-2 py-0.5">
                         <input
@@ -366,6 +918,9 @@ export function AsmDebuggerPanel({
           <table className="w-full border-collapse font-mono-code text-[11px]">
             <thead className="sticky top-0 bg-slate-900 text-slate-400">
               <tr>
+                <th className="w-8 border-b border-slate-800 px-1.5 py-1 text-center" title="Toggle Breakpoint">
+                  BP
+                </th>
                 <th className="border-b border-slate-800 px-2 py-1 text-left">PC</th>
                 <th className="border-b border-slate-800 px-2 py-1 text-left">Instruction</th>
                 <th className="border-b border-slate-800 px-2 py-1 text-left">Binary</th>
@@ -374,14 +929,47 @@ export function AsmDebuggerPanel({
             <tbody>
               {assembled.instructions.map((ins) => {
                 const isActive = ins.romAddress === cpu.PC;
+                const hasBp = romBreakpoints.has(ins.romAddress);
+                const lbl = pcToLabel[ins.romAddress];
                 return (
                   <tr
                     key={ins.romAddress}
-                    className={isActive ? 'bg-amber-500/20 text-amber-200' : 'bg-slate-950/30 text-slate-300'}
+                    className={
+                      isActive
+                        ? 'bg-amber-500/20 text-amber-200'
+                        : hasBp
+                          ? 'bg-rose-500/10 text-slate-200'
+                          : 'bg-slate-950/30 text-slate-300'
+                    }
                   >
-                    <td className="border-b border-slate-800/60 px-2 py-0.5">
+                    <td className="border-b border-slate-800/60 px-1.5 py-0.5 text-center">
+                      <button
+                        type="button"
+                        onClick={() => toggleBreakpointForRom(ins)}
+                        title={
+                          hasBp
+                            ? `Remove breakpoint at PC=${ins.romAddress} (line ${ins.sourceLine})`
+                            : `Set breakpoint at PC=${ins.romAddress} (line ${ins.sourceLine})`
+                        }
+                        className="inline-flex h-4 w-4 items-center justify-center rounded-full hover:bg-rose-500/20"
+                      >
+                        <span
+                          className={`block h-2.5 w-2.5 rounded-full transition ${
+                            hasBp
+                              ? 'bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.8)]'
+                              : 'border border-slate-700 bg-transparent hover:border-rose-400'
+                          }`}
+                        />
+                      </button>
+                    </td>
+                    <td className="border-b border-slate-800/60 px-2 py-0.5 whitespace-nowrap">
                       {isActive ? '▶ ' : ''}
                       {ins.romAddress}
+                      {lbl && (
+                        <span className="ml-1.5 rounded bg-slate-800 px-1 text-[10px] text-amber-300">
+                          {lbl}
+                        </span>
+                      )}
                     </td>
                     <td className="border-b border-slate-800/60 px-2 py-0.5">{ins.rawText}</td>
                     <td className="border-b border-slate-800/60 px-2 py-0.5 text-slate-500">

@@ -109,6 +109,23 @@ export function HelpModal({
                 </ul>
               </section>
 
+              <section className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
+                <h3 className="mb-1.5 text-sm font-semibold text-emerald-300">
+                  Visual Schematic &amp; Live Sim Controls
+                </h3>
+                <ul className="list-disc space-y-1 pl-5 text-slate-300">
+                  <li>
+                    <strong>Wiring:</strong> Drag or click ports in either direction (source → target or target → source); press <kbd className="rounded border border-slate-700 bg-slate-800 px-1 py-0.5 text-[10px]">Esc</kbd> or right-click to cancel.
+                  </li>
+                  <li>
+                    <strong>Navigation &amp; Layout:</strong> Scroll mouse wheel to zoom toward the cursor, drag empty canvas to pan, and drag gates or individual <code className="font-mono-code">IN</code>/<code className="font-mono-code">OUT</code> terminals freely.
+                  </li>
+                  <li>
+                    <strong>Editing &amp; Precision:</strong> Double-click an internal wire label to rename it, use <kbd className="rounded border border-slate-700 bg-slate-800 px-1 py-0.5 text-[10px]">Shift</kbd>+Click or marquee drag for multi-select, toggle <strong>Grid Snap</strong> for aligned placement, and inspect live signal values directly on wires in <strong>Live Sim</strong> mode.
+                  </li>
+                </ul>
+              </section>
+
               <section className="grid gap-3 md:grid-cols-2">
                 <div className="rounded-lg border border-slate-800 bg-slate-950/80 p-3">
                   <div className="mb-1.5 text-xs font-semibold text-emerald-300">
@@ -206,6 +223,23 @@ set a 1, set b 1, eval, output;`}
                     </p>
                   </div>
                 </div>
+              </section>
+
+              <section className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
+                <h3 className="mb-1.5 text-sm font-semibold text-sky-300">
+                  Live Debugger &amp; Breakpoints
+                </h3>
+                <ul className="list-disc space-y-1 pl-5 text-slate-300">
+                  <li>
+                    <strong>Breakpoints:</strong> Click the left gutter in the ASM editor or any row dot in the <strong>ROM</strong> table to toggle red breakpoints; <strong>Run</strong> and <strong>Fast Run</strong> pause automatically when PC hits a breakpoint.
+                  </li>
+                  <li>
+                    <strong>Variable Watch (<code className="font-mono-code">16(var)</code>):</strong> Allocated variables starting at RAM 16 appear as inline-editable watch pills (and <code className="font-mono-code">addr(name)</code> rows in RAM) that highlight whenever written.
+                  </li>
+                  <li>
+                    <strong>Live Step Trace &amp; Test Loader:</strong> Watch the last executed instruction, next instruction, and changed registers step-by-step, or use <strong>Load Test</strong> to seed any test case&apos;s RAM/phases straight into the live CPU.
+                  </li>
+                </ul>
               </section>
 
               <section className="grid gap-3 md:grid-cols-2">

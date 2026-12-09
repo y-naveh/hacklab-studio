@@ -10,10 +10,10 @@ import {
   RotateCcw,
   Square,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { assemble, AssemblyError } from '../../core/asm/assembler';
 import { runTestSuiteAsync, SuiteRunResult } from '../../core/asm/runner';
-import { TestSuite } from '../../core/asm/testParser';
+import { TestCase, TestSuite } from '../../core/asm/testParser';
 import { triggerTextDownload } from '../../core/devPack/exportZip';
 import {
   getMedalRank,
@@ -63,6 +63,33 @@ export function StoryAsmWorkspace({
   const [suiteResult, setSuiteResult] = useState<SuiteRunResult | null>(null);
   const [running, setRunning] = useState(false);
   const [activePcLine, setActivePcLine] = useState<number | null>(null);
+  const [breakpointLines, setBreakpointLines] = useState<Set<number>>(() => new Set());
+
+  const handleToggleBreakpointLine = (line: number) => {
+    setBreakpointLines((prev) => {
+      const next = new Set(prev);
+      if (next.has(line)) next.delete(line);
+      else next.add(line);
+      return next;
+    });
+  };
+
+  const debugTestCases = useMemo<TestCase[]>(
+    () =>
+      level.tests.map((t, idx) => ({
+        id: `${level.id}-dbg-${idx}`,
+        name: t.name,
+        description: t.description,
+        in: t.in,
+        expect: t.expect,
+        expectScreen: t.expectScreen,
+        ramLabels: t.ramLabels,
+        maxCycles: t.maxCycles,
+        runCycles: t.runCycles,
+        steps: t.steps,
+      })),
+    [level]
+  );
 
   const abortRef = useRef<AbortController | null>(null);
   const saveTimerRef = useRef<number | null>(null);
@@ -73,6 +100,7 @@ export function StoryAsmWorkspace({
     setAssemblyErrors([]);
     setRevealedHints(0);
     setRightTab('brief');
+    setBreakpointLines(new Set());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [level.id]);
 
@@ -288,6 +316,8 @@ export function StoryAsmWorkspace({
               onChange={handleCodeChange}
               onRunShortcut={handleRun}
               activePcLine={rightTab === 'debugger' ? activePcLine : null}
+              breakpointLines={breakpointLines}
+              onToggleBreakpointLine={handleToggleBreakpointLine}
               fontSize={fontSize}
             />
             </div>
@@ -425,6 +455,10 @@ export function StoryAsmWorkspace({
                 source={code}
                 defaultRamJump={level.defaultRamJump ?? 0}
                 onActivePcLineChange={setActivePcLine}
+                breakpointLines={breakpointLines}
+                onToggleBreakpointLine={handleToggleBreakpointLine}
+                onClearBreakpoints={() => setBreakpointLines(new Set())}
+                debugTestCases={debugTestCases}
               />
             )}
           </div>

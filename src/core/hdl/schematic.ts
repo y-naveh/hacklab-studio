@@ -1,5 +1,6 @@
 import { parseHDL } from './hdlParser';
-import { isStandardChipName, STANDARD_CHIPS } from './standardChips';
+import type { HdlLiveSignalSnapshot } from './simulator';
+import { isStandardChipName, maskBits, STANDARD_CHIPS } from './standardChips';
 import { BusSlice, PinDef } from './types';
 
 export interface SchematicChipSpec {
@@ -832,4 +833,109 @@ export function resolveEdgeWireNames(
     }
   }
   return edgeLabels;
+}
+
+export interface SchematicEdgeSignal {
+  value: number;
+  width: number;
+  isHigh: boolean;
+}
+
+/**
+ * Resolves the exact live signal value and width for every edge in a SchematicGraph
+ * from a ChipSimulator's live signal snapshot (handling chipIn, true/false constants,
+ * internal wires, chipOut fan-outs, and bus slices).
+ */
+export function evaluateSchematicEdgeSignals(
+  graph: SchematicGraph,
+  snapshot: HdlLiveSignalSnapshot,
+  customChips?: Record<string, string>
+): Record<string, SchematicEdgeSignal> {
+  const customSpecs = buildCustomChipSpecMap(customChips);
+  const edgeWireNames = resolveEdgeWireNames(graph, customChips);
+  const out: Record<string, SchematicEdgeSignal> = {};
+
+  for (const edge of graph.edges) {
+    const src = edge.source;
+    const tgt = edge.target;
+
+    if (src.kind === 'const') {
+      const w = getEndpointBitWidth(tgt, graph, customSpecs) ?? 1;
+      const value = src.value === 'true' ? maskBits(w) : 0;
+      out[edge.id] = { value, width: w, isHigh: value !== 0 };
+      continue;
+    }
+
+    if (src.kind === 'chipIn') {
+      const entry = snapshot.inputs[src.pin];
+      if (!entry) continue;
+      if (src.slice) {
+        const w = Math.max(1, src.slice.end - src.slice.start + 1);
+        const value = (entry.value >>> src.slice.start) & maskBits(w);
+        out[edge.id] = { value, width: w, isHigh: value !== 0 };
+      } else {
+        const w = entry.width;
+        const value = entry.value & maskBits(w);
+        out[edge.id] = { value, width: w, isHigh: value !== 0 };
+      }
+      continue;
+    }
+
+    // Source is a partPin -> either internal wire (to partPin) or chipOut
+    if (src.kind === 'partPin') {
+      if (tgt.kind === 'partPin') {
+        const wireName = edgeWireNames[edge.id];
+        const wireEntry = wireName ? snapshot.internals[wireName] : undefined;
+        if (wireEntry) {
+          const w = wireEntry.width;
+          const value = wireEntry.value & maskBits(w);
+          out[edge.id] = { value, width: w, isHigh: value !== 0 };
+          continue;
+        }
+        const partEntry = snapshot.partOutputs?.[src.nodeId]?.[src.pin];
+        if (partEntry) {
+          if (src.slice) {
+            const w = Math.max(1, src.slice.end - src.slice.start + 1);
+            const value = (partEntry.value >>> src.slice.start) & maskBits(w);
+            out[edge.id] = { value, width: w, isHigh: value !== 0 };
+          } else {
+            const w = partEntry.width;
+            const value = partEntry.value & maskBits(w);
+            out[edge.id] = { value, width: w, isHigh: value !== 0 };
+          }
+        }
+        continue;
+      }
+
+      if (tgt.kind === 'chipOut') {
+        const outEntry = snapshot.outputs[tgt.pin];
+        if (outEntry) {
+          if (tgt.slice) {
+            const w = Math.max(1, tgt.slice.end - tgt.slice.start + 1);
+            const value = (outEntry.value >>> tgt.slice.start) & maskBits(w);
+            out[edge.id] = { value, width: w, isHigh: value !== 0 };
+          } else {
+            const w = outEntry.width;
+            const value = outEntry.value & maskBits(w);
+            out[edge.id] = { value, width: w, isHigh: value !== 0 };
+          }
+          continue;
+        }
+        const partEntry = snapshot.partOutputs?.[src.nodeId]?.[src.pin];
+        if (partEntry) {
+          if (src.slice) {
+            const w = Math.max(1, src.slice.end - src.slice.start + 1);
+            const value = (partEntry.value >>> src.slice.start) & maskBits(w);
+            out[edge.id] = { value, width: w, isHigh: value !== 0 };
+          } else {
+            const w = partEntry.width;
+            const value = partEntry.value & maskBits(w);
+            out[edge.id] = { value, width: w, isHigh: value !== 0 };
+          }
+        }
+      }
+    }
+  }
+
+  return out;
 }
