@@ -23,7 +23,8 @@ HackLab Studio is a unified client-side browser IDE with a collapsible, resizabl
 - **Built-In Quick-Reference Cheat Sheets & Local Pack Support (`.dev`)**
   - Built-in context-aware HDL & ASM quick-reference cheat sheets (HDL syntax, schematic/live-sim controls, full ASM `dest`/`comp`/`jump` mnemonics, predefined symbols, `RAM 16+` variable allocation, and one-click vanilla demos)
   - Optionally import declarative `.dev` curriculum packs locally in Settings or via drag-and-drop; supports the compact binary `HLDEV1` (gzip+XOR) container as well as plain JSON fallback, stored strictly in browser `IndexedDB` with zero network uploads
-  - Export and restore local progress as JSON (`Merge` or `Replace` mode) directly from Settings
+  - Optional **Writing ↔ Trace & Translate** exam-drill workspace for both HDL and ASM (interactive truth tables & clock-cycle trace tables, truth-table Boolean equivalence grading, normalized Hack ASM instruction checks, multiple-choice analysis, and worked explanations) when bundled in a `.dev` pack
+  - Export and restore local progress (levels and drills) as JSON (`Merge` or `Replace` mode) directly from Settings
 
 ## Quick Start
 

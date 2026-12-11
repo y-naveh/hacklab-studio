@@ -11,10 +11,17 @@ export interface StoredLevelProgress {
   updatedAt?: number;
 }
 
+export interface StoredDrillProgress {
+  solved: boolean;
+  attempts: number;
+  solvedAt?: string;
+}
+
 export interface StoredPackState {
   pack: HackLabDevPack | null;
   hdlProgress: Record<string, StoredLevelProgress>;
   asmProgress: Record<string, StoredLevelProgress>;
+  drillProgress: Record<string, StoredDrillProgress>;
 }
 
 export interface ProgressBackupFile {
@@ -23,6 +30,7 @@ export interface ProgressBackupFile {
   exportedAt: string;
   hdlProgress: Record<string, StoredLevelProgress>;
   asmProgress: Record<string, StoredLevelProgress>;
+  drillProgress?: Record<string, StoredDrillProgress>;
 }
 
 export interface ImportProgressResult {
@@ -30,6 +38,7 @@ export interface ImportProgressResult {
   error?: string;
   hdlProgress?: Record<string, StoredLevelProgress>;
   asmProgress?: Record<string, StoredLevelProgress>;
+  drillProgress?: Record<string, StoredDrillProgress>;
   importedCount?: number;
 }
 
@@ -41,7 +50,7 @@ const ACTIVE_PACK_KEY = 'active-pack';
 
 // In-memory fallback for environments without IndexedDB (e.g. Node unit tests)
 const memoryPackStore = new Map<string, HackLabDevPack>();
-const memoryProgressStore = new Map<string, StoredLevelProgress>();
+const memoryProgressStore = new Map<string, StoredLevelProgress | StoredDrillProgress>();
 
 function hasIndexedDB(): boolean {
   return typeof indexedDB !== 'undefined' && indexedDB !== null;
@@ -124,24 +133,31 @@ export async function loadStoredPackState(): Promise<StoredPackState> {
     const pack = memoryPackStore.get(ACTIVE_PACK_KEY) ?? null;
     const hdlProgress: Record<string, StoredLevelProgress> = {};
     const asmProgress: Record<string, StoredLevelProgress> = {};
+    const drillProgress: Record<string, StoredDrillProgress> = {};
     for (const [k, v] of memoryProgressStore.entries()) {
-      if (k.startsWith('hdl:')) hdlProgress[k.slice(4)] = v;
-      else if (k.startsWith('asm:')) asmProgress[k.slice(4)] = v;
+      if (k.startsWith('hdl:')) hdlProgress[k.slice(4)] = v as StoredLevelProgress;
+      else if (k.startsWith('asm:')) asmProgress[k.slice(4)] = v as StoredLevelProgress;
+      else if (k.startsWith('drill:')) drillProgress[k.slice(6)] = v as StoredDrillProgress;
     }
-    return { pack, hdlProgress, asmProgress };
+    return { pack, hdlProgress, asmProgress, drillProgress };
   }
 
   const db = await openDatabase();
   try {
     const pack = (await idbGet<HackLabDevPack>(db, STORE_PACK, ACTIVE_PACK_KEY)) ?? null;
-    const allProg = await idbGetAllEntries<StoredLevelProgress>(db, STORE_PROGRESS);
+    const allProg = await idbGetAllEntries<StoredLevelProgress | StoredDrillProgress>(
+      db,
+      STORE_PROGRESS
+    );
     const hdlProgress: Record<string, StoredLevelProgress> = {};
     const asmProgress: Record<string, StoredLevelProgress> = {};
+    const drillProgress: Record<string, StoredDrillProgress> = {};
     for (const [k, v] of allProg) {
-      if (k.startsWith('hdl:')) hdlProgress[k.slice(4)] = v;
-      else if (k.startsWith('asm:')) asmProgress[k.slice(4)] = v;
+      if (k.startsWith('hdl:')) hdlProgress[k.slice(4)] = v as StoredLevelProgress;
+      else if (k.startsWith('asm:')) asmProgress[k.slice(4)] = v as StoredLevelProgress;
+      else if (k.startsWith('drill:')) drillProgress[k.slice(6)] = v as StoredDrillProgress;
     }
-    return { pack, hdlProgress, asmProgress };
+    return { pack, hdlProgress, asmProgress, drillProgress };
   } finally {
     db.close();
   }
@@ -172,6 +188,24 @@ export async function saveLevelProgress(
   progress: StoredLevelProgress
 ): Promise<void> {
   const key = `${domain}:${levelId}`;
+  if (!hasIndexedDB()) {
+    memoryProgressStore.set(key, progress);
+    return;
+  }
+
+  const db = await openDatabase();
+  try {
+    await idbPut(db, STORE_PROGRESS, key, progress);
+  } finally {
+    db.close();
+  }
+}
+
+export async function saveDrillProgress(
+  drillId: string,
+  progress: StoredDrillProgress
+): Promise<void> {
+  const key = `drill:${drillId}`;
   if (!hasIndexedDB()) {
     memoryProgressStore.set(key, progress);
     return;
@@ -322,9 +356,68 @@ function mergeProgressMaps(
   return out;
 }
 
+function sanitizeDrillProgressEntry(raw: unknown): StoredDrillProgress | null {
+  if (!isPlainRecord(raw)) return null;
+  if (typeof raw.solved !== 'boolean') return null;
+  const attempts =
+    typeof raw.attempts === 'number' && Number.isFinite(raw.attempts) && raw.attempts >= 0
+      ? Math.floor(raw.attempts)
+      : 0;
+  const entry: StoredDrillProgress = {
+    solved: raw.solved,
+    attempts,
+  };
+  if (typeof raw.solvedAt === 'string' && raw.solvedAt.trim().length > 0) {
+    entry.solvedAt = raw.solvedAt;
+  }
+  return entry;
+}
+
+function parseDrillProgressRecord(
+  raw: unknown
+): { ok: true; map: Record<string, StoredDrillProgress> } | { ok: false; error: string } {
+  if (raw === undefined) {
+    return { ok: true, map: {} };
+  }
+  if (!isPlainRecord(raw)) {
+    return { ok: false, error: "Backup field 'drillProgress' must be an object." };
+  }
+  const map: Record<string, StoredDrillProgress> = {};
+  for (const [drillId, val] of Object.entries(raw)) {
+    const clean = sanitizeDrillProgressEntry(val);
+    if (!clean) {
+      return { ok: false, error: `Invalid drill progress entry for '${drillId}'.` };
+    }
+    map[drillId] = clean;
+  }
+  return { ok: true, map };
+}
+
+function mergeDrillProgressMaps(
+  existing: Record<string, StoredDrillProgress>,
+  incoming: Record<string, StoredDrillProgress>
+): Record<string, StoredDrillProgress> {
+  const out: Record<string, StoredDrillProgress> = { ...existing };
+  for (const [id, entry] of Object.entries(incoming)) {
+    const prev = out[id];
+    if (!prev) {
+      out[id] = entry;
+    } else {
+      const solvedAt = entry.solvedAt ?? prev.solvedAt;
+      out[id] = {
+        solved: prev.solved || entry.solved,
+        attempts: Math.max(prev.attempts, entry.attempts),
+        ...(solvedAt ? { solvedAt } : {}),
+      };
+    }
+  }
+  return out;
+}
+
 async function replaceAllProgressInStorage(
   hdlProgress: Record<string, StoredLevelProgress>,
-  asmProgress: Record<string, StoredLevelProgress>
+  asmProgress: Record<string, StoredLevelProgress>,
+  drillProgress: Record<string, StoredDrillProgress>
 ): Promise<void> {
   if (!hasIndexedDB()) {
     memoryProgressStore.clear();
@@ -333,6 +426,9 @@ async function replaceAllProgressInStorage(
     }
     for (const [id, entry] of Object.entries(asmProgress)) {
       memoryProgressStore.set(`asm:${id}`, entry);
+    }
+    for (const [id, entry] of Object.entries(drillProgress)) {
+      memoryProgressStore.set(`drill:${id}`, entry);
     }
     return;
   }
@@ -349,6 +445,9 @@ async function replaceAllProgressInStorage(
       for (const [id, entry] of Object.entries(asmProgress)) {
         store.put(entry, `asm:${id}`);
       }
+      for (const [id, entry] of Object.entries(drillProgress)) {
+        store.put(entry, `drill:${id}`);
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -358,13 +457,14 @@ async function replaceAllProgressInStorage(
 }
 
 export async function exportProgressBackup(): Promise<string> {
-  const { hdlProgress, asmProgress } = await loadStoredPackState();
+  const { hdlProgress, asmProgress, drillProgress } = await loadStoredPackState();
   const payload: ProgressBackupFile = {
     format: 'hacklab-progress-backup',
     version: 1,
     exportedAt: new Date().toISOString(),
     hdlProgress,
     asmProgress,
+    drillProgress,
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -397,27 +497,35 @@ export async function importProgressBackup(
   if (!parsedHdl.ok) return { ok: false, error: parsedHdl.error };
   const parsedAsm = parseProgressRecord(parsed.asmProgress, 'asmProgress');
   if (!parsedAsm.ok) return { ok: false, error: parsedAsm.error };
+  const parsedDrills = parseDrillProgressRecord(parsed.drillProgress);
+  if (!parsedDrills.ok) return { ok: false, error: parsedDrills.error };
 
   const importedCount =
-    Object.keys(parsedHdl.map).length + Object.keys(parsedAsm.map).length;
+    Object.keys(parsedHdl.map).length +
+    Object.keys(parsedAsm.map).length +
+    Object.keys(parsedDrills.map).length;
 
   let finalHdl: Record<string, StoredLevelProgress>;
   let finalAsm: Record<string, StoredLevelProgress>;
+  let finalDrills: Record<string, StoredDrillProgress>;
 
   if (mode === 'merge') {
     const existing = await loadStoredPackState();
     finalHdl = mergeProgressMaps(existing.hdlProgress, parsedHdl.map);
     finalAsm = mergeProgressMaps(existing.asmProgress, parsedAsm.map);
+    finalDrills = mergeDrillProgressMaps(existing.drillProgress, parsedDrills.map);
   } else {
     finalHdl = parsedHdl.map;
     finalAsm = parsedAsm.map;
+    finalDrills = parsedDrills.map;
   }
 
-  await replaceAllProgressInStorage(finalHdl, finalAsm);
+  await replaceAllProgressInStorage(finalHdl, finalAsm, finalDrills);
   return {
     ok: true,
     hdlProgress: finalHdl,
     asmProgress: finalAsm,
+    drillProgress: finalDrills,
     importedCount,
   };
 }

@@ -269,9 +269,15 @@ export function SettingsModal({
                   <span className="font-semibold text-slate-200">{loadedPack.ui.modeLabel}</span>
                   <span className="font-mono-code text-slate-400">{loadedPack.packId}</span>
                 </div>
-                <div className="flex gap-3 text-xs text-slate-400">
+                <div className="flex flex-wrap gap-3 text-xs text-slate-400">
                   <span>HDL Levels: {loadedPack.hdl?.levels.length ?? 0}</span>
                   <span>ASM Levels: {loadedPack.asm?.levels.length ?? 0}</span>
+                  {(loadedPack.hdlDrills?.length ?? 0) > 0 && (
+                    <span>HDL Drills: {loadedPack.hdlDrills?.length}</span>
+                  )}
+                  {(loadedPack.asmDrills?.length ?? 0) > 0 && (
+                    <span>ASM Drills: {loadedPack.asmDrills?.length}</span>
+                  )}
                 </div>
 
                 {loadedPack.ui.allowCampaignLockToggle && (

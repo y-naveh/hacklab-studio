@@ -30,6 +30,8 @@ export interface PackGroup {
   unlockMinRatio?: number;
   /** Optional flag requiring all levels matching coreBadge to be solved to unlock next group. */
   unlockRequireCore?: boolean;
+  /** Optional flag making this group (and its levels) immediately playable even under Progressive Unlock. */
+  unlockedByDefault?: boolean;
 }
 
 export interface SerializedHdlLevel {
@@ -53,6 +55,7 @@ export interface SerializedHdlLevel {
   hasHardwareView?: boolean;
   romPresets?: RomPreset[];
   exportFilename?: string;
+  unlockedByDefault?: boolean;
   targets: {
     parGates: number;
     optimalGates: number;
@@ -99,6 +102,7 @@ export interface SerializedAsmLevel {
   hasKeyboard?: boolean;
   defaultRamJump?: number;
   exportFilename?: string;
+  unlockedByDefault?: boolean;
   targets: {
     parSize: number;
     optimalSize: number;
@@ -110,6 +114,96 @@ export interface SerializedAsmLevel {
   tests: SerializedAsmTestCase[];
   embeddedTst?: string;
   embeddedCmp?: string;
+}
+
+export type DrillDomain = 'hdl' | 'asm';
+
+export type DrillCategory =
+  | 'truth-table'
+  | 'clock-trace'
+  | 'boolean-hdl'
+  | 'analysis'
+  | 'exec-trace'
+  | 'pseudocode-asm'
+  | 'what-if'
+  | 'symbols-binary';
+
+export type DrillDifficulty = 'basic' | 'exam' | 'tricky';
+
+export type DrillFieldValidator =
+  | 'int'
+  | 'bit'
+  | 'boolean'
+  | 'asm-instruction'
+  | 'text-exact';
+
+export interface DrillTableColumn {
+  key: string;
+  header: string;
+  editable?: boolean;
+  width?: string;
+}
+
+export interface DrillTablePart {
+  kind: 'table';
+  id: string;
+  label: string;
+  columns: DrillTableColumn[];
+  rows: Record<string, string | number>[];
+  expected: Record<string, string | number>[];
+}
+
+export interface DrillFieldSpec {
+  key: string;
+  label: string;
+  placeholder?: string;
+  validator: DrillFieldValidator;
+  vars?: string[];
+  expected: string | number;
+  accepted?: Array<string | number>;
+}
+
+export interface DrillFieldsPart {
+  kind: 'fields';
+  id: string;
+  label: string;
+  fields: DrillFieldSpec[];
+}
+
+export interface DrillChoiceOption {
+  id: string;
+  text: string;
+  code?: string;
+}
+
+export interface DrillChoicePart {
+  kind: 'choice';
+  id: string;
+  label: string;
+  options: DrillChoiceOption[];
+  correctOptionId: string;
+}
+
+export type DrillPart = DrillTablePart | DrillFieldsPart | DrillChoicePart;
+
+export interface DrillCodeBlock {
+  language: 'hdl' | 'asm' | 'pseudo';
+  title?: string;
+  content: string;
+}
+
+export interface QuizDrill {
+  id: string;
+  domain: DrillDomain;
+  title: string;
+  category: DrillCategory;
+  difficulty: DrillDifficulty;
+  prompt: string;
+  codeBlock?: DrillCodeBlock;
+  parts: DrillPart[];
+  hint?: string;
+  explanation: string;
+  relatedWritingLevelId?: string;
 }
 
 export interface HackLabDevPack {
@@ -127,7 +221,13 @@ export interface HackLabDevPack {
     groups: PackGroup[];
     levels: SerializedAsmLevel[];
   };
+  hdlDrills?: QuizDrill[];
+  asmDrills?: QuizDrill[];
 }
+
+export type DevPack = HackLabDevPack;
+export type StoryHdlLevel = SerializedHdlLevel;
+export type StoryAsmLevel = SerializedAsmLevel;
 
 export interface PackValidationResult {
   ok: boolean;
@@ -136,6 +236,134 @@ export interface PackValidationResult {
 }
 
 const VALID_MEDAL_IDS = new Set<string>(['bronze', 'silver', 'gold', 'master']);
+const VALID_DRILL_CATEGORIES = new Set<string>([
+  'truth-table',
+  'clock-trace',
+  'boolean-hdl',
+  'analysis',
+  'exec-trace',
+  'pseudocode-asm',
+  'what-if',
+  'symbols-binary',
+]);
+const VALID_DRILL_DIFFICULTIES = new Set<string>(['basic', 'exam', 'tricky']);
+const VALID_FIELD_VALIDATORS = new Set<string>([
+  'int',
+  'bit',
+  'boolean',
+  'asm-instruction',
+  'text-exact',
+]);
+const VALID_CODE_LANGUAGES = new Set<string>(['hdl', 'asm', 'pseudo']);
+
+function validateDrills(
+  raw: unknown,
+  expectedDomain: DrillDomain,
+  prefix: string,
+  errors: string[]
+): void {
+  if (!Array.isArray(raw)) {
+    errors.push(`${prefix} must be an array.`);
+    return;
+  }
+  const seenIds = new Set<string>();
+  for (let i = 0; i < raw.length; i++) {
+    const d = raw[i];
+    const p = `${prefix}[${i}]`;
+    if (!isRecord(d)) {
+      errors.push(`${p} must be an object.`);
+      continue;
+    }
+    if (!isNonEmptyString(d.id)) {
+      errors.push(`${p}.id must be a non-empty string.`);
+    } else if (seenIds.has(d.id)) {
+      errors.push(`${p}.id '${d.id}' is duplicated.`);
+    } else {
+      seenIds.add(d.id);
+    }
+    if (d.domain !== expectedDomain) {
+      errors.push(`${p}.domain must be '${expectedDomain}'.`);
+    }
+    if (!isNonEmptyString(d.title)) errors.push(`${p}.title is required.`);
+    if (typeof d.category !== 'string' || !VALID_DRILL_CATEGORIES.has(d.category)) {
+      errors.push(`${p}.category '${String(d.category)}' is invalid.`);
+    }
+    if (typeof d.difficulty !== 'string' || !VALID_DRILL_DIFFICULTIES.has(d.difficulty)) {
+      errors.push(`${p}.difficulty must be basic, exam, or tricky.`);
+    }
+    if (!isNonEmptyString(d.prompt)) errors.push(`${p}.prompt is required.`);
+    if (typeof d.explanation !== 'string') errors.push(`${p}.explanation must be a string.`);
+
+    if (d.codeBlock !== undefined) {
+      if (!isRecord(d.codeBlock)) {
+        errors.push(`${p}.codeBlock must be an object.`);
+      } else {
+        if (typeof d.codeBlock.language !== 'string' || !VALID_CODE_LANGUAGES.has(d.codeBlock.language)) {
+          errors.push(`${p}.codeBlock.language must be hdl, asm, or pseudo.`);
+        }
+        if (typeof d.codeBlock.content !== 'string') {
+          errors.push(`${p}.codeBlock.content must be a string.`);
+        }
+      }
+    }
+
+    if (!Array.isArray(d.parts) || d.parts.length === 0) {
+      errors.push(`${p}.parts must be a non-empty array.`);
+    } else {
+      for (let j = 0; j < d.parts.length; j++) {
+        const part = d.parts[j];
+        const pp = `${p}.parts[${j}]`;
+        if (!isRecord(part)) {
+          errors.push(`${pp} must be an object.`);
+          continue;
+        }
+        if (!isNonEmptyString(part.id)) errors.push(`${pp}.id is required.`);
+        if (!isNonEmptyString(part.label)) errors.push(`${pp}.label is required.`);
+
+        if (part.kind === 'table') {
+          if (!Array.isArray(part.columns) || part.columns.length === 0) {
+            errors.push(`${pp}.columns must be a non-empty array.`);
+          }
+          if (!Array.isArray(part.rows) || !Array.isArray(part.expected)) {
+            errors.push(`${pp}.rows and ${pp}.expected must be arrays.`);
+          } else if (part.rows.length !== part.expected.length) {
+            errors.push(`${pp}.rows and ${pp}.expected must have the same length.`);
+          }
+        } else if (part.kind === 'fields') {
+          if (!Array.isArray(part.fields) || part.fields.length === 0) {
+            errors.push(`${pp}.fields must be a non-empty array.`);
+          } else {
+            for (let k = 0; k < part.fields.length; k++) {
+              const f = part.fields[k];
+              const fp = `${pp}.fields[${k}]`;
+              if (!isRecord(f)) {
+                errors.push(`${fp} must be an object.`);
+                continue;
+              }
+              if (!isNonEmptyString(f.key)) errors.push(`${fp}.key is required.`);
+              if (!isNonEmptyString(f.label)) errors.push(`${fp}.label is required.`);
+              if (typeof f.validator !== 'string' || !VALID_FIELD_VALIDATORS.has(f.validator)) {
+                errors.push(`${fp}.validator '${String(f.validator)}' is invalid.`);
+              }
+              if (typeof f.expected !== 'string' && typeof f.expected !== 'number') {
+                errors.push(`${fp}.expected must be a string or number.`);
+              }
+            }
+          }
+        } else if (part.kind === 'choice') {
+          if (!Array.isArray(part.options) || part.options.length < 2) {
+            errors.push(`${pp}.options must have at least 2 choices.`);
+          }
+          if (!isNonEmptyString(part.correctOptionId)) {
+            errors.push(`${pp}.correctOptionId is required.`);
+          }
+        } else {
+          errors.push(`${pp}.kind '${String(part.kind)}' must be table, fields, or choice.`);
+        }
+      }
+    }
+  }
+}
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -224,8 +452,13 @@ export function validateDevPack(raw: unknown): PackValidationResult {
     }
   }
 
-  if (raw.hdl === undefined && raw.asm === undefined) {
-    errors.push('Pack must contain at least one of "hdl" or "asm" sections.');
+  if (
+    raw.hdl === undefined &&
+    raw.asm === undefined &&
+    raw.hdlDrills === undefined &&
+    raw.asmDrills === undefined
+  ) {
+    errors.push('Pack must contain at least one of "hdl", "asm", "hdlDrills", or "asmDrills".');
   }
 
   // Validate HDL section
@@ -348,6 +581,14 @@ export function validateDevPack(raw: unknown): PackValidationResult {
     }
   }
 
+  // Validate optional Trace & Translate drill sections
+  if (raw.hdlDrills !== undefined) {
+    validateDrills(raw.hdlDrills, 'hdl', 'hdlDrills', errors);
+  }
+  if (raw.asmDrills !== undefined) {
+    validateDrills(raw.asmDrills, 'asm', 'asmDrills', errors);
+  }
+
   if (errors.length > 0) {
     return { ok: false, errors };
   }
@@ -398,6 +639,12 @@ export function mergeDevPacks(
     },
     hdl: incoming.hdl ?? existing.hdl,
     asm: incoming.asm ?? existing.asm,
+    ...(incoming.hdlDrills !== undefined || existing.hdlDrills !== undefined
+      ? { hdlDrills: incoming.hdlDrills ?? existing.hdlDrills }
+      : {}),
+    ...(incoming.asmDrills !== undefined || existing.asmDrills !== undefined
+      ? { asmDrills: incoming.asmDrills ?? existing.asmDrills }
+      : {}),
   };
 }
 

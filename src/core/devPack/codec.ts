@@ -142,3 +142,6 @@ export async function decodeDevPackBytes(bytes: Uint8Array): Promise<PackValidat
     };
   }
 }
+
+export const encodeDevPack = encodeDevPackBytes;
+export const decodeDevPack = decodeDevPackBytes;

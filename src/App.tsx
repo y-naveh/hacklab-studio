@@ -1,9 +1,10 @@
-import { BookOpen, Cpu, Layers, Settings, Terminal } from 'lucide-react';
+import { BookOpen, ClipboardCheck, Code2, Cpu, Layers, Settings, Terminal } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AsmWorkbench } from './components/asm/AsmWorkbench';
 import { HdlWorkbench } from './components/hdl/HdlWorkbench';
 import { HelpModal } from './components/shared/HelpModal';
 import { SettingsModal, StudioSettings } from './components/shared/SettingsModal';
+import { DrillWorkspace } from './components/story/DrillWorkspace';
 import { StoryAsmWorkspace } from './components/story/StoryAsmWorkspace';
 import { StoryHdlWorkspace } from './components/story/StoryHdlWorkspace';
 import { StoryLevelSelect } from './components/story/StoryLevelSelect';
@@ -16,7 +17,9 @@ import {
   importProgressBackup,
   loadStoredPackState,
   removeLoadedPack,
+  saveDrillProgress,
   saveLevelProgress,
+  StoredDrillProgress,
   StoredLevelProgress,
 } from './core/devPack/storage';
 
@@ -63,8 +66,12 @@ function resolveAvailableDomain(
   current: 'hdl' | 'asm',
   pack: HackLabDevPack
 ): 'hdl' | 'asm' {
-  const hasHdl = Boolean(pack.hdl && pack.hdl.levels.length > 0);
-  const hasAsm = Boolean(pack.asm && pack.asm.levels.length > 0);
+  const hasHdl = Boolean(
+    (pack.hdl && pack.hdl.levels.length > 0) || (pack.hdlDrills && pack.hdlDrills.length > 0)
+  );
+  const hasAsm = Boolean(
+    (pack.asm && pack.asm.levels.length > 0) || (pack.asmDrills && pack.asmDrills.length > 0)
+  );
   if (current === 'hdl' && !hasHdl && hasAsm) return 'asm';
   if (current === 'asm' && !hasAsm && hasHdl) return 'hdl';
   return current;
@@ -83,8 +90,11 @@ export function App() {
   const [loadedPack, setLoadedPack] = useState<HackLabDevPack | null>(null);
   const [hdlProgress, setHdlProgress] = useState<Record<string, StoredLevelProgress>>({});
   const [asmProgress, setAsmProgress] = useState<Record<string, StoredLevelProgress>>({});
+  const [drillProgress, setDrillProgress] = useState<Record<string, StoredDrillProgress>>({});
   const [selectedHdlLevelId, setSelectedHdlLevelId] = useState<string | null>(null);
   const [selectedAsmLevelId, setSelectedAsmLevelId] = useState<string | null>(null);
+  const [hdlStoryMode, setHdlStoryMode] = useState<'writing' | 'drills'>('writing');
+  const [asmStoryMode, setAsmStoryMode] = useState<'writing' | 'drills'>('writing');
 
   const [showHelp, setShowHelp] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
@@ -143,6 +153,7 @@ export function App() {
         setLoadedPack(state.pack);
         setHdlProgress(state.hdlProgress);
         setAsmProgress(state.asmProgress);
+        setDrillProgress(state.drillProgress);
         if (state.pack) {
           const storedPack = state.pack;
           setAppMode('pack');
@@ -190,6 +201,7 @@ export function App() {
     if (clearProgress) {
       setHdlProgress({});
       setAsmProgress({});
+      setDrillProgress({});
     }
     setPackNotice(null);
     setPackError(null);
@@ -206,6 +218,11 @@ export function App() {
     } else {
       setAsmProgress((prev) => ({ ...prev, [levelId]: next }));
     }
+  };
+
+  const handleSaveDrillProgress = async (drillId: string, next: StoredDrillProgress) => {
+    await saveDrillProgress(drillId, next);
+    setDrillProgress((prev) => ({ ...prev, [drillId]: next }));
   };
 
   const handleExportProgress = async () => {
@@ -234,8 +251,11 @@ export function App() {
       }
       setHdlProgress(res.hdlProgress);
       setAsmProgress(res.asmProgress);
+      if (res.drillProgress) setDrillProgress(res.drillProgress);
       const totalSaved =
-        Object.keys(res.hdlProgress).length + Object.keys(res.asmProgress).length;
+        Object.keys(res.hdlProgress).length +
+        Object.keys(res.asmProgress).length +
+        Object.keys(res.drillProgress ?? {}).length;
       setProgressNotice(
         `${mode === 'merge' ? 'Merged' : 'Replaced with'} ${res.importedCount ?? 0} backup entr${(res.importedCount ?? 0) === 1 ? 'y' : 'ies'} (${totalSaved} total saved locally).`
       );
@@ -493,6 +513,99 @@ export function App() {
         </div>
       </header>
 
+      {/* Story Mode Sub-Navigation: Writing <-> Trace & Translate (both HDL & ASM) */}
+      {appMode === 'pack' && loadedPack && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/60 px-4 py-1.5 text-xs">
+          {editorDomain === 'hdl' ? (
+            <>
+              <div className="flex rounded-lg border border-slate-700/90 bg-slate-950 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setHdlStoryMode('writing')}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-semibold transition ${
+                    hdlStoryMode === 'writing'
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Code2 className="h-3.5 w-3.5" />
+                  Writing (HDL &amp; Schematic)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHdlStoryMode('drills')}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-semibold transition ${
+                    hdlStoryMode === 'drills'
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <ClipboardCheck className="h-3.5 w-3.5" />
+                  Trace &amp; Translate
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 font-mono-code text-[10px] ${
+                      hdlStoryMode === 'drills'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {loadedPack.hdlDrills?.length ?? 0}
+                  </span>
+                </button>
+              </div>
+              <div className="font-mono-code text-[11px] text-slate-400">
+                {hdlStoryMode === 'drills'
+                  ? `${(loadedPack.hdlDrills ?? []).filter((d) => drillProgress[d.id]?.solved).length}/${loadedPack.hdlDrills?.length ?? 0} HDL drills solved`
+                  : `${(loadedPack.hdl?.levels ?? []).filter((l) => hdlProgress[l.id]?.solved).length}/${loadedPack.hdl?.levels.length ?? 0} HDL levels solved`}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex rounded-lg border border-slate-700/90 bg-slate-950 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setAsmStoryMode('writing')}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-semibold transition ${
+                    asmStoryMode === 'writing'
+                      ? 'bg-sky-600 text-white shadow-xs'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Code2 className="h-3.5 w-3.5" />
+                  Writing (Assembly)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAsmStoryMode('drills')}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-semibold transition ${
+                    asmStoryMode === 'drills'
+                      ? 'bg-sky-600 text-white shadow-xs'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <ClipboardCheck className="h-3.5 w-3.5" />
+                  Trace &amp; Translate
+                  <span
+                    className={`rounded-full px-1.5 py-0.2 font-mono-code text-[10px] ${
+                      asmStoryMode === 'drills'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {loadedPack.asmDrills?.length ?? 0}
+                  </span>
+                </button>
+              </div>
+              <div className="font-mono-code text-[11px] text-slate-400">
+                {asmStoryMode === 'drills'
+                  ? `${(loadedPack.asmDrills ?? []).filter((d) => drillProgress[d.id]?.solved).length}/${loadedPack.asmDrills?.length ?? 0} ASM drills solved`
+                  : `${(loadedPack.asm?.levels ?? []).filter((l) => asmProgress[l.id]?.solved).length}/${loadedPack.asm?.levels.length ?? 0} ASM levels solved`}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
       {/* Main Workspace */}
       <main className="relative min-h-0 flex-1 overflow-hidden">
         {appMode === 'workbench' || !loadedPack ? (
@@ -519,7 +632,19 @@ export function App() {
             />
           )
         ) : editorDomain === 'hdl' ? (
-          activeHdlLevel ? (
+          hdlStoryMode === 'drills' ? (
+            <DrillWorkspace
+              domain="hdl"
+              pack={loadedPack}
+              drills={loadedPack.hdlDrills ?? []}
+              drillProgress={drillProgress}
+              onSaveDrillProgress={handleSaveDrillProgress}
+              onOpenWritingLevel={(levelId) => {
+                setSelectedHdlLevelId(levelId);
+                setHdlStoryMode('writing');
+              }}
+            />
+          ) : activeHdlLevel ? (
             <StoryHdlWorkspace
               pack={loadedPack}
               level={activeHdlLevel}
@@ -543,6 +668,18 @@ export function App() {
               onSelectLevel={(id) => setSelectedHdlLevelId(id)}
             />
           )
+        ) : asmStoryMode === 'drills' ? (
+          <DrillWorkspace
+            domain="asm"
+            pack={loadedPack}
+            drills={loadedPack.asmDrills ?? []}
+            drillProgress={drillProgress}
+            onSaveDrillProgress={handleSaveDrillProgress}
+            onOpenWritingLevel={(levelId) => {
+              setSelectedAsmLevelId(levelId);
+              setAsmStoryMode('writing');
+            }}
+          />
         ) : activeAsmLevel ? (
           <StoryAsmWorkspace
             pack={loadedPack}
@@ -617,7 +754,11 @@ export function App() {
           onRemovePack={handleRemovePack}
           packError={packError}
           packNotice={packNotice}
-          savedProgressCount={Object.keys(hdlProgress).length + Object.keys(asmProgress).length}
+          savedProgressCount={
+            Object.keys(hdlProgress).length +
+            Object.keys(asmProgress).length +
+            Object.keys(drillProgress).length
+          }
           onExportProgress={handleExportProgress}
           onImportProgressFile={handleImportProgressFile}
           progressError={progressError}

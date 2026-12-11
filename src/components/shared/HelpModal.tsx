@@ -126,6 +126,9 @@ export function HelpModal({
                   <li>
                     <strong>Live Sim &amp; Export:</strong> Inspect live wire values, click <code className="font-mono-code">IN</code> value pills to toggle inputs, step through tests or click <strong>Jump to Fail</strong> (toggleable in Settings), and export diagrams as <strong>SVG</strong> or 2× <strong>PNG</strong>.
                   </li>
+                  <li>
+                    <strong>Trace &amp; Translate Practice:</strong> When a loaded pack includes drills, switch between <strong>Writing</strong> and <strong>Trace &amp; Translate</strong> to practice truth tables, clock-cycle traces, and Boolean expressions (any algebraically equivalent formula using <code className="font-mono-code">!</code>, <code className="font-mono-code">~</code>, <code className="font-mono-code">&apos;</code>, <code className="font-mono-code">&amp;</code>, <code className="font-mono-code">*</code>, <code className="font-mono-code">|</code>, <code className="font-mono-code">+</code>, <code className="font-mono-code">^</code> is accepted).
+                  </li>
                 </ul>
               </section>
 
@@ -357,6 +360,9 @@ set a 1, set b 1, eval, output;`}
                   </li>
                   <li>
                     <strong>Live Step Trace &amp; Test Loader:</strong> Watch the last executed instruction, next instruction, and changed registers step-by-step, or use <strong>Load Test</strong> to seed any test case&apos;s RAM/phases straight into the live CPU.
+                  </li>
+                  <li>
+                    <strong>Trace &amp; Translate Practice:</strong> When a loaded pack includes ASM drills, switch between <strong>Writing (Assembly)</strong> and <strong>Trace &amp; Translate</strong> for execution trace tables, pseudocode translation, what-if analysis, and symbol/binary drills.
                   </li>
                 </ul>
               </section>
