@@ -482,14 +482,18 @@ describe('Bidirectional HDL <-> Schematic Compiler', () => {
       expect(compileHDL(schematicToHdl(pasted2.graph)).ok).toBe(true);
     }
 
-    // Verify enlarged typography card sizing provides generous room on wide chips (ALU, CPU, Mux8Way16)
+    // Verify enlarged pin typography & 0/1 button sizing provides generous room on wide chips (ALU, CPU, Mux8Way16)
     for (const partName of ['ALU', 'CPU', 'Mux8Way16'] as const) {
       const spec = resolveSchematicChipSpec(partName, {});
       const dims = getNodeDimensions(spec);
-      expect(dims.width).toBeGreaterThanOrEqual(186);
-      expect(dims.height).toBeGreaterThanOrEqual(34 + Math.max(spec!.inputs.length, spec!.outputs.length) * 28);
+      expect(dims.width).toBeGreaterThanOrEqual(220);
+      expect(dims.height).toBeGreaterThanOrEqual(
+        38 + Math.max(spec!.inputs.length, spec!.outputs.length) * 34
+      );
     }
-    expect(getTerminalDimensions({ name: 'instruction', width: 16 }).width).toBeGreaterThanOrEqual(220);
+    const wideTerm = getTerminalDimensions({ name: 'instruction', width: 16 });
+    expect(wideTerm.width).toBeGreaterThanOrEqual(250);
+    expect(wideTerm.height).toBe(40);
   });
 
   it('runs Jump to First Fail cleanly: stops at the first failing step or reports all passed', () => {

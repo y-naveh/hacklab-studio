@@ -1,5 +1,5 @@
 import { BookOpen, Cpu, Layers, Settings, Terminal } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AsmWorkbench } from './components/asm/AsmWorkbench';
 import { HdlWorkbench } from './components/hdl/HdlWorkbench';
 import { HelpModal } from './components/shared/HelpModal';
@@ -70,6 +70,10 @@ function resolveAvailableDomain(
   return current;
 }
 
+function isFileDrag(e: DragEvent | React.DragEvent): boolean {
+  return Array.from(e.dataTransfer?.types ?? []).includes('Files');
+}
+
 export function App() {
   const [editorDomain, setEditorDomain] = useState<'hdl' | 'asm'>('hdl');
   const [appMode, setAppMode] = useState<'workbench' | 'pack'>('workbench');
@@ -88,7 +92,34 @@ export function App() {
   const [packNotice, setPackNotice] = useState<string | null>(null);
   const [progressError, setProgressError] = useState<string | null>(null);
   const [progressNotice, setProgressNotice] = useState<string | null>(null);
-  const [dragActive, setDragActive] = useState(false);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const dragDepthRef = useRef(0);
+
+  const clearFileDragOverlay = useCallback(() => {
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+  }, []);
+
+  // Ensure the file-drop overlay can never get stuck if a browser drops a dragleave event
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' || e.code === 'Escape') {
+        clearFileDragOverlay();
+      }
+    };
+    window.addEventListener('drop', clearFileDragOverlay);
+    window.addEventListener('dragend', clearFileDragOverlay);
+    window.addEventListener('blur', clearFileDragOverlay);
+    document.addEventListener('visibilitychange', clearFileDragOverlay);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('drop', clearFileDragOverlay);
+      window.removeEventListener('dragend', clearFileDragOverlay);
+      window.removeEventListener('blur', clearFileDragOverlay);
+      document.removeEventListener('visibilitychange', clearFileDragOverlay);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [clearFileDragOverlay]);
 
   const [hdlDrops, setHdlDrops] = useState<
     Array<{ kind: 'hdl' | 'hdltest' | 'tst' | 'cmp' | 'hack'; content: string; name: string }>
@@ -214,8 +245,9 @@ export function App() {
   };
 
   const handleGlobalDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    if (!isFileDrag(e)) return;
     e.preventDefault();
-    setDragActive(false);
+    clearFileDragOverlay();
     const files = Array.from(e.dataTransfer.files);
     if (files.length === 0) return;
 
@@ -349,12 +381,23 @@ export function App() {
   return (
     <div
       className="flex h-screen flex-col bg-slate-950 text-slate-100"
-      onDragOver={(e) => {
+      onDragEnter={(e) => {
+        if (!isFileDrag(e)) return;
         e.preventDefault();
-        setDragActive(true);
+        dragDepthRef.current += 1;
+        setIsDraggingFiles(true);
+      }}
+      onDragOver={(e) => {
+        if (!isFileDrag(e)) return;
+        e.preventDefault();
+        if (!isDraggingFiles) setIsDraggingFiles(true);
       }}
       onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setDragActive(false);
+        if (!isFileDrag(e)) return;
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (e.relatedTarget === null || dragDepthRef.current === 0 || e.currentTarget === e.target) {
+          clearFileDragOverlay();
+        }
       }}
       onDrop={handleGlobalDrop}
     >
@@ -524,13 +567,19 @@ export function App() {
           />
         )}
 
-        {/* Drag-and-Drop Overlay */}
-        {dragActive && (
-          <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center border-2 border-dashed border-emerald-400 bg-slate-950/85 backdrop-blur-xs">
-            <div className="rounded-xl border border-emerald-500/40 bg-slate-900 px-6 py-4 text-center shadow-2xl">
+        {/* Drag-and-Drop Overlay (files only; click or Esc dismisses immediately) */}
+        {isDraggingFiles && (
+          <div
+            onClick={clearFileDragOverlay}
+            className="absolute inset-0 z-40 flex cursor-pointer items-center justify-center border-2 border-dashed border-emerald-400 bg-slate-950/85 backdrop-blur-xs"
+          >
+            <div className="pointer-events-none rounded-xl border border-emerald-500/40 bg-slate-900 px-6 py-4 text-center shadow-2xl">
               <div className="text-sm font-bold text-emerald-300">Drop Files to Load</div>
               <div className="mt-1 text-xs text-slate-400">
                 Supports .hdl, .asm, .tst, .cmp, .hacktest, .hdltest, .json, and .hack
+              </div>
+              <div className="mt-2 text-[10px] text-slate-500">
+                Click anywhere or press Esc to dismiss
               </div>
             </div>
           </div>

@@ -1842,8 +1842,8 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
         if (y + h > maxY) maxY = y + h;
       };
 
-      const inWingPad = showLiveOverlay ? 72 : 12;
-      const outWingPad = showLiveOverlay ? 110 : 12;
+      const inWingPad = showLiveOverlay ? 86 : 12;
+      const outWingPad = showLiveOverlay ? 130 : 12;
 
       curGraph.inputs.forEach((pin, idx) => {
         const pos = resolveInPinPos(curGraph, pin.name, idx);
@@ -2187,11 +2187,14 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
     };
 
     const handleCanvasDrop = (e: React.DragEvent<SVGSVGElement>) => {
+      const types = Array.from(e.dataTransfer?.types ?? []);
+      if (!types.includes('text/x-hacklab-part')) return;
       e.preventDefault();
+      e.stopPropagation();
       const partName = e.dataTransfer.getData('text/x-hacklab-part');
       if (!partName) return;
       const pt = clientToCanvas(e.clientX, e.clientY);
-      placeNode(partName, { x: pt.x - 75, y: pt.y - 30 });
+      placeNode(partName, { x: pt.x - 90, y: pt.y - 36 });
     };
 
     const hitRadiusWorld = Math.min(34, Math.max(PORT_HIT_RADIUS, PORT_HIT_RADIUS / zoom));
@@ -2946,7 +2949,12 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                 };
                 setIsPanning(true);
               }}
-              onDragOver={(e) => e.preventDefault()}
+              onDragOver={(e) => {
+                const types = Array.from(e.dataTransfer?.types ?? []);
+                if (types.includes('text/x-hacklab-part')) {
+                  e.preventDefault();
+                }
+              }}
               onDrop={handleCanvasDrop}
             >
               <defs>
@@ -3021,16 +3029,16 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
                   if (isSelected) {
                     stroke = '#f43f5e';
-                    strokeWidth = 3.5;
+                    strokeWidth = isBus ? 5.4 : 4;
                     useGlow = true;
                   } else if (liveSig) {
                     if (liveSig.width === 1) {
                       stroke = liveSig.isHigh ? '#10b981' : '#475569';
-                      strokeWidth = liveSig.isHigh ? 3 : 2;
+                      strokeWidth = liveSig.isHigh ? 3.8 : 3;
                       useGlow = liveSig.isHigh;
                     } else {
                       stroke = liveSig.isHigh ? '#38bdf8' : '#475569';
-                      strokeWidth = liveSig.isHigh ? 3.2 : 2.5;
+                      strokeWidth = liveSig.isHigh ? 5.2 : 4.4;
                       useGlow = liveSig.isHigh;
                     }
                   } else {
@@ -3039,11 +3047,13 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                       : edge.target.kind === 'chipOut'
                         ? '#34d399'
                         : '#38bdf8';
-                    strokeWidth = isBus ? 3 : 2;
+                    strokeWidth = isBus ? 4.4 : 3;
                   }
 
                   if (isNetHighlighted) {
-                    strokeWidth = Math.max(strokeWidth + 1.1, 3.4);
+                    strokeWidth = isBus
+                      ? Math.max(strokeWidth + 0.9, 5.4)
+                      : Math.max(strokeWidth + 0.9, 4);
                     useGlow = true;
                     if (liveSig && !liveSig.isHigh && !isSelected) {
                       stroke = '#94a3b8';
@@ -3088,7 +3098,7 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         d={d}
                         fill="none"
                         stroke="transparent"
-                        strokeWidth={14}
+                        strokeWidth={16}
                         onPointerEnter={() => setHoveredEdgeId(edge.id)}
                         onPointerLeave={() =>
                           setHoveredEdgeId((prev) => (prev === edge.id ? null : prev))
@@ -3223,8 +3233,8 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                   const livePillW =
                     liveInText !== null
                       ? pin.width === 1
-                        ? 30
-                        : Math.max(48, Math.ceil(liveInText.length * 7.6 + 16))
+                        ? 34
+                        : Math.max(54, Math.ceil(liveInText.length * 8.4 + 20))
                       : 0;
 
                   return (
@@ -3242,9 +3252,10 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                       {/* Interactive Live Value Pill docked cleanly on left outer wing */}
                       {liveInEntry && liveInText !== null && liveSim && (
                         <g
-                          transform={`translate(${-livePillW - 6}, 3)`}
-                          className="cursor-pointer"
+                          transform={`translate(${-livePillW - 7}, 5)`}
+                          className="group cursor-pointer"
                           onPointerDown={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => e.stopPropagation()}
                           onClick={(e) => {
                             e.stopPropagation();
                             if (pin.width === 1) {
@@ -3266,8 +3277,17 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                           }}
                         >
                           <rect
+                            data-export-ignore="1"
+                            x={-3}
+                            y={-3}
+                            width={livePillW + 6}
+                            height={36}
+                            rx={9}
+                            fill="transparent"
+                          />
+                          <rect
                             width={livePillW}
-                            height={28}
+                            height={30}
                             rx={7}
                             fill={
                               pin.width === 1
@@ -3282,27 +3302,28 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                               pin.width === 1
                                 ? liveInVal
                                   ? '#34d399'
-                                  : '#475569'
+                                  : '#64748b'
                                 : liveInVal !== 0
                                   ? '#38bdf8'
-                                  : '#475569'
+                                  : '#64748b'
                             }
-                            strokeWidth={1.5}
+                            strokeWidth={1.8}
+                            className="transition group-hover:brightness-125"
                           />
                           <text
                             x={livePillW / 2}
-                            y={18.5}
+                            y={20}
                             textAnchor="middle"
                             fill={
                               pin.width === 1
                                 ? liveInVal
                                   ? '#ecfdf5'
-                                  : '#94a3b8'
+                                  : '#e2e8f0'
                                 : liveInVal !== 0
                                   ? '#e0f2fe'
-                                  : '#94a3b8'
+                                  : '#e2e8f0'
                             }
-                            fontSize={12}
+                            fontSize={13.5}
                             fontWeight={700}
                             fontFamily="ui-monospace, monospace"
                             pointerEvents="none"
@@ -3322,29 +3343,29 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                       />
                       {/* Subtle drag-grip dots on left */}
                       <g fill="#475569" pointerEvents="none">
-                        <circle cx={6} cy={12} r={1.1} />
-                        <circle cx={6} cy={17} r={1.1} />
-                        <circle cx={6} cy={22} r={1.1} />
-                        <circle cx={9.5} cy={12} r={1.1} />
-                        <circle cx={9.5} cy={17} r={1.1} />
-                        <circle cx={9.5} cy={22} r={1.1} />
+                        <circle cx={6} cy={14} r={1.2} />
+                        <circle cx={6} cy={20} r={1.2} />
+                        <circle cx={6} cy={26} r={1.2} />
+                        <circle cx={10} cy={14} r={1.2} />
+                        <circle cx={10} cy={20} r={1.2} />
+                        <circle cx={10} cy={26} r={1.2} />
                       </g>
                       {/* IN Badge */}
                       <rect
-                        x={14}
-                        y={8}
-                        width={24}
-                        height={18}
+                        x={15}
+                        y={10}
+                        width={26}
+                        height={20}
                         rx={4}
                         fill="#0c4a6e"
                         pointerEvents="none"
                       />
                       <text
-                        x={26}
-                        y={20.5}
+                        x={28}
+                        y={23.5}
                         textAnchor="middle"
                         fill="#38bdf8"
-                        fontSize={10}
+                        fontSize={10.5}
                         fontWeight={700}
                         fontFamily="ui-monospace, monospace"
                         pointerEvents="none"
@@ -3353,10 +3374,10 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                       </text>
                       {/* Pin Label */}
                       <text
-                        x={45}
-                        y={21.5}
+                        x={48}
+                        y={25}
                         fill="#f1f5f9"
-                        fontSize={13}
+                        fontSize={15}
                         fontWeight={600}
                         fontFamily="ui-monospace, monospace"
                         pointerEvents="none"
@@ -3380,12 +3401,16 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                               : '#38bdf8'
                         )}
                       {editableHeader && (
-                        <g data-export-ignore="1" onPointerDown={(e) => e.stopPropagation()}>
+                        <g
+                          data-export-ignore="1"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => e.stopPropagation()}
+                        >
                           <rect
-                            x={dims.width - 48}
-                            y={9}
-                            width={16}
-                            height={16}
+                            x={dims.width - 50}
+                            y={11}
+                            width={17}
+                            height={18}
                             rx={3}
                             fill="#1e293b"
                             className="cursor-pointer hover:fill-slate-700"
@@ -3395,20 +3420,20 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                             }}
                           />
                           <text
-                            x={dims.width - 40}
-                            y={20}
+                            x={dims.width - 41.5}
+                            y={23.5}
                             textAnchor="middle"
                             fill="#94a3b8"
-                            fontSize={10}
+                            fontSize={10.5}
                             pointerEvents="none"
                           >
                             ✎
                           </text>
                           <rect
-                            x={dims.width - 30}
-                            y={9}
-                            width={15}
-                            height={16}
+                            x={dims.width - 31}
+                            y={11}
+                            width={16}
+                            height={18}
                             rx={3}
                             fill="#1e293b"
                             className="cursor-pointer hover:fill-rose-900/70"
@@ -3418,11 +3443,11 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                             }}
                           />
                           <text
-                            x={dims.width - 22.5}
-                            y={20.5}
+                            x={dims.width - 23}
+                            y={24}
                             textAnchor="middle"
                             fill="#94a3b8"
-                            fontSize={11.5}
+                            fontSize={12}
                             pointerEvents="none"
                           >
                             ×
@@ -3469,8 +3494,8 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                   const outPillW =
                     outPillText !== null
                       ? pin.width === 1 && !expText
-                        ? 30
-                        : Math.max(48, Math.ceil(outPillText.length * 7.4 + 16))
+                        ? 34
+                        : Math.max(54, Math.ceil(outPillText.length * 8.2 + 20))
                       : 0;
 
                   return (
@@ -3495,9 +3520,9 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                       />
                       <text
                         x={16}
-                        y={21.5}
+                        y={25}
                         fill="#f1f5f9"
-                        fontSize={13}
+                        fontSize={15}
                         fontWeight={600}
                         fontFamily="ui-monospace, monospace"
                         pointerEvents="none"
@@ -3506,20 +3531,20 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         {pin.width > 1 ? `[${pin.width}]` : ''}
                       </text>
                       <rect
-                        x={dims.width - 44}
-                        y={8}
-                        width={28}
-                        height={18}
+                        x={dims.width - 48}
+                        y={10}
+                        width={31}
+                        height={20}
                         rx={4}
                         fill="#064e3b"
                         pointerEvents="none"
                       />
                       <text
-                        x={dims.width - 30}
-                        y={20.5}
+                        x={dims.width - 32.5}
+                        y={23.5}
                         textAnchor="middle"
                         fill="#34d399"
-                        fontSize={10}
+                        fontSize={10.5}
                         fontWeight={700}
                         fontFamily="ui-monospace, monospace"
                         pointerEvents="none"
@@ -3527,12 +3552,12 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         OUT
                       </text>
                       <g fill="#475569" pointerEvents="none">
-                        <circle cx={dims.width - 10.5} cy={12} r={1.1} />
-                        <circle cx={dims.width - 10.5} cy={17} r={1.1} />
-                        <circle cx={dims.width - 10.5} cy={22} r={1.1} />
-                        <circle cx={dims.width - 7} cy={12} r={1.1} />
-                        <circle cx={dims.width - 7} cy={17} r={1.1} />
-                        <circle cx={dims.width - 7} cy={22} r={1.1} />
+                        <circle cx={dims.width - 11} cy={14} r={1.2} />
+                        <circle cx={dims.width - 11} cy={20} r={1.2} />
+                        <circle cx={dims.width - 11} cy={26} r={1.2} />
+                        <circle cx={dims.width - 7} cy={14} r={1.2} />
+                        <circle cx={dims.width - 7} cy={20} r={1.2} />
+                        <circle cx={dims.width - 7} cy={26} r={1.2} />
                       </g>
                       {port &&
                         renderPortTarget(
@@ -3550,12 +3575,16 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                               : '#34d399'
                         )}
                       {editableHeader && (
-                        <g data-export-ignore="1" onPointerDown={(e) => e.stopPropagation()}>
+                        <g
+                          data-export-ignore="1"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => e.stopPropagation()}
+                        >
                           <rect
-                            x={dims.width - 80}
-                            y={9}
-                            width={16}
-                            height={16}
+                            x={dims.width - 86}
+                            y={11}
+                            width={17}
+                            height={18}
                             rx={3}
                             fill="#1e293b"
                             className="cursor-pointer hover:fill-slate-700"
@@ -3565,20 +3594,20 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                             }}
                           />
                           <text
-                            x={dims.width - 72}
-                            y={20}
+                            x={dims.width - 77.5}
+                            y={23.5}
                             textAnchor="middle"
                             fill="#94a3b8"
-                            fontSize={10}
+                            fontSize={10.5}
                             pointerEvents="none"
                           >
                             ✎
                           </text>
                           <rect
-                            x={dims.width - 62}
-                            y={9}
-                            width={15}
-                            height={16}
+                            x={dims.width - 67}
+                            y={11}
+                            width={16}
+                            height={18}
                             rx={3}
                             fill="#1e293b"
                             className="cursor-pointer hover:fill-rose-900/70"
@@ -3588,11 +3617,11 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                             }}
                           />
                           <text
-                            x={dims.width - 54.5}
-                            y={20.5}
+                            x={dims.width - 59}
+                            y={24}
                             textAnchor="middle"
                             fill="#94a3b8"
-                            fontSize={11.5}
+                            fontSize={12}
                             pointerEvents="none"
                           >
                             ×
@@ -3602,10 +3631,10 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
 
                       {/* Live Output Value Pill docked cleanly on right outer wing */}
                       {liveOutEntry && outPillText !== null && (
-                        <g transform={`translate(${dims.width + 6}, 3)`} pointerEvents="none">
+                        <g transform={`translate(${dims.width + 7}, 5)`} pointerEvents="none">
                           <rect
                             width={outPillW}
-                            height={28}
+                            height={30}
                             rx={7}
                             fill={
                               check
@@ -3627,13 +3656,13 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                                   ? pin.width === 1
                                     ? '#10b981'
                                     : '#38bdf8'
-                                  : '#475569'
+                                  : '#64748b'
                             }
-                            strokeWidth={check ? 2 : 1.5}
+                            strokeWidth={check ? 2 : 1.8}
                           />
                           <text
                             x={outPillW / 2}
-                            y={18.5}
+                            y={20}
                             textAnchor="middle"
                             fill={
                               check
@@ -3642,9 +3671,9 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                                   : '#ffe4e6'
                                 : liveOutVal !== 0
                                   ? '#ecfdf5'
-                                  : '#94a3b8'
+                                  : '#e2e8f0'
                             }
-                            fontSize={12}
+                            fontSize={13.5}
                             fontWeight={700}
                             fontFamily="ui-monospace, monospace"
                           >
@@ -3683,15 +3712,15 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                       {/* Header Bar */}
                       <rect
                         width={dims.width}
-                        height={30}
+                        height={34}
                         rx={7}
                         fill={spec?.clocked ? '#2e1065' : '#1e293b'}
                       />
                       <text
-                        x={12}
-                        y={20}
-                        fill="#f1f5f9"
-                        fontSize={13.5}
+                        x={14}
+                        y={22.5}
+                        fill="#f8fafc"
+                        fontSize={15}
                         fontWeight={700}
                         fontFamily="ui-monospace, monospace"
                         pointerEvents="none"
@@ -3700,12 +3729,12 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                       </text>
                       {spec?.clocked && (
                         <text
-                          x={dims.width - 12}
-                          y={19}
+                          x={dims.width - 14}
+                          y={21.5}
                           textAnchor="end"
                           fill="#c4b5fd"
-                          fontSize={10}
-                          fontWeight={600}
+                          fontSize={11}
+                          fontWeight={700}
                           fontFamily="ui-monospace, monospace"
                           pointerEvents="none"
                         >
@@ -3731,79 +3760,119 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         const labelText = `${pin.name}${pin.width > 1 ? `[${pin.width}]` : ''}`;
                         const outPinAtRow = spec?.outputs[idx];
                         const outLabelW = outPinAtRow
-                          ? (outPinAtRow.name.length + (outPinAtRow.width > 1 ? 4 : 0)) * 7.5 + 22
+                          ? (outPinAtRow.name.length + (outPinAtRow.width > 1 ? 4 : 0)) * 8.6 + 24
                           : 18;
                         const tieOffX = Math.max(
                           56,
                           Math.min(
-                            dims.width - outLabelW - 34,
-                            Math.round(18 + labelText.length * 7.4 + 5)
+                            dims.width - outLabelW - 56,
+                            Math.round(16 + labelText.length * 8.6 + 8)
                           )
                         );
                         return (
                           <g key={`in-${pin.name}`}>
                             <text
-                              x={15}
-                              y={py + 4.5}
-                              fill={constVal ? '#fde68a' : '#e2e8f0'}
-                              fontSize={12}
+                              x={16}
+                              y={py + 5}
+                              fill={constVal ? '#fde68a' : '#f1f5f9'}
+                              fontSize={14}
+                              fontWeight={500}
                               fontFamily="ui-monospace, monospace"
                               pointerEvents="none"
                             >
                               {labelText}
                             </text>
+                            {/* Generous 24×22 clickable 0 / 1 tie-off pills with expanded transparent hit targets */}
                             <g
-                              transform={`translate(${tieOffX}, ${py - 7.5})`}
+                              transform={`translate(${tieOffX}, ${py - 11})`}
                               onPointerDown={(e) => e.stopPropagation()}
+                              onMouseDown={(e) => e.stopPropagation()}
                             >
-                              <rect
-                                x={0}
-                                y={0}
-                                width={13}
-                                height={14}
-                                rx={3}
-                                fill={constVal === 'false' ? '#b45309' : '#1e293b'}
-                                className="cursor-pointer hover:fill-slate-700"
+                              <g
+                                className="group cursor-pointer"
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onMouseDown={(e) => e.stopPropagation()}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   handleTieOff(node.id, pin.name, 'false');
                                 }}
-                              />
-                              <text
-                                x={6.5}
-                                y={10.5}
-                                textAnchor="middle"
-                                fill={constVal === 'false' ? '#ffffff' : '#94a3b8'}
-                                fontSize={9.5}
-                                fontWeight={constVal === 'false' ? 700 : 500}
-                                pointerEvents="none"
                               >
-                                0
-                              </text>
-                              <rect
-                                x={15}
-                                y={0}
-                                width={13}
-                                height={14}
-                                rx={3}
-                                fill={constVal === 'true' ? '#047857' : '#1e293b'}
-                                className="cursor-pointer hover:fill-slate-700"
+                                <rect
+                                  data-export-ignore="1"
+                                  x={-2}
+                                  y={-2}
+                                  width={28}
+                                  height={26}
+                                  rx={6}
+                                  fill="transparent"
+                                />
+                                <rect
+                                  x={0}
+                                  y={0}
+                                  width={24}
+                                  height={22}
+                                  rx={5}
+                                  fill={constVal === 'false' ? '#b45309' : '#1e293b'}
+                                  stroke={constVal === 'false' ? '#fbbf24' : '#475569'}
+                                  strokeWidth={constVal === 'false' ? 1.8 : 1.2}
+                                  className="transition group-hover:fill-slate-700 group-hover:stroke-amber-400"
+                                />
+                                <text
+                                  x={12}
+                                  y={15.5}
+                                  textAnchor="middle"
+                                  fill={constVal === 'false' ? '#ffffff' : '#cbd5e1'}
+                                  fontSize={12.5}
+                                  fontWeight={700}
+                                  fontFamily="ui-monospace, monospace"
+                                  pointerEvents="none"
+                                >
+                                  0
+                                </text>
+                              </g>
+                              <g
+                                transform="translate(28, 0)"
+                                className="group cursor-pointer"
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onMouseDown={(e) => e.stopPropagation()}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   handleTieOff(node.id, pin.name, 'true');
                                 }}
-                              />
-                              <text
-                                x={21.5}
-                                y={10.5}
-                                textAnchor="middle"
-                                fill={constVal === 'true' ? '#ffffff' : '#94a3b8'}
-                                fontSize={9.5}
-                                fontWeight={constVal === 'true' ? 700 : 500}
-                                pointerEvents="none"
                               >
-                                1
-                              </text>
+                                <rect
+                                  data-export-ignore="1"
+                                  x={-2}
+                                  y={-2}
+                                  width={28}
+                                  height={26}
+                                  rx={6}
+                                  fill="transparent"
+                                />
+                                <rect
+                                  x={0}
+                                  y={0}
+                                  width={24}
+                                  height={22}
+                                  rx={5}
+                                  fill={constVal === 'true' ? '#047857' : '#1e293b'}
+                                  stroke={constVal === 'true' ? '#34d399' : '#475569'}
+                                  strokeWidth={constVal === 'true' ? 1.8 : 1.2}
+                                  className="transition group-hover:fill-slate-700 group-hover:stroke-emerald-400"
+                                />
+                                <text
+                                  x={12}
+                                  y={15.5}
+                                  textAnchor="middle"
+                                  fill={constVal === 'true' ? '#ffffff' : '#cbd5e1'}
+                                  fontSize={12.5}
+                                  fontWeight={700}
+                                  fontFamily="ui-monospace, monospace"
+                                  pointerEvents="none"
+                                >
+                                  1
+                                </text>
+                              </g>
                             </g>
                             {port &&
                               renderPortTarget(
@@ -3826,11 +3895,12 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                         return (
                           <g key={`out-${pin.name}`}>
                             <text
-                              x={dims.width - 15}
-                              y={py + 4.5}
+                              x={dims.width - 16}
+                              y={py + 5}
                               textAnchor="end"
-                              fill="#a7f3d0"
-                              fontSize={12}
+                              fill="#d1fae5"
+                              fontSize={14}
+                              fontWeight={500}
                               fontFamily="ui-monospace, monospace"
                               pointerEvents="none"
                             >
@@ -3882,14 +3952,14 @@ export const HdlSchematicEditor = forwardRef<HdlSchematicHandle, HdlSchematicEdi
                       d={previewWirePath}
                       fill="none"
                       stroke={pendingWire.hoveredTarget ? '#34d399' : '#38bdf8'}
-                      strokeWidth={pendingWire.hoveredTarget ? 3 : 2.2}
-                      strokeDasharray={pendingWire.hoveredTarget ? undefined : '6 4'}
+                      strokeWidth={pendingWire.hoveredTarget ? 3.8 : 3}
+                      strokeDasharray={pendingWire.hoveredTarget ? undefined : '7 5'}
                       strokeLinecap="round"
                     />
                     <circle
                       cx={pendingWire.curX}
                       cy={pendingWire.curY}
-                      r={pendingWire.hoveredTarget ? 5 : 3.5}
+                      r={pendingWire.hoveredTarget ? 5.5 : 4}
                       fill={pendingWire.hoveredTarget ? '#34d399' : '#38bdf8'}
                     />
                   </g>

@@ -125,11 +125,11 @@ export function resolveSchematicChipSpec(
   return customSpecs[partName] ?? null;
 }
 
-export const NODE_HEADER_H = 34;
-export const NODE_PIN_ROW_H = 28;
-export const NODE_PIN_OFFSET_Y = 14;
+export const NODE_HEADER_H = 38;
+export const NODE_PIN_ROW_H = 34;
+export const NODE_PIN_OFFSET_Y = 17;
 
-export const TERMINAL_HEIGHT = 34;
+export const TERMINAL_HEIGHT = 40;
 export const TERMINAL_ROW_GAP = 14;
 export const TERMINAL_IN_X = 24;
 export const TERMINAL_TOP_Y = 56;
@@ -137,7 +137,7 @@ export const TERMINAL_TOP_Y = 56;
 /** Deterministic terminal pill sizing for draggable Chip IN / OUT pins. */
 export function getTerminalDimensions(pin: PinDef): { width: number; height: number } {
   const labelLen = pin.name.length + (pin.width > 1 ? 4 : 0);
-  const width = Math.max(164, Math.min(276, Math.ceil(labelLen * 8.1 + 110)));
+  const width = Math.max(182, Math.min(316, Math.ceil(labelLen * 9.2 + 124)));
   return { width, height: TERMINAL_HEIGHT };
 }
 
@@ -148,13 +148,13 @@ export function extractGraphPinPositions(graph: SchematicGraph): SchematicPinPos
   };
 }
 
-/** Dynamic card sizing so wide chips (Mux8Way16, ALU, DMux8Way, CPU) never overlap pins or labels. */
+/** Dynamic card sizing so wide chips (Mux8Way16, ALU, DMux8Way, CPU) never overlap pins, labels, or 0/1 controls. */
 export function getNodeDimensions(spec: SchematicChipSpec | null): { width: number; height: number } {
   const inCount = spec?.inputs.length ?? 2;
   const outCount = spec?.outputs.length ?? 1;
   const maxPins = Math.max(inCount, outCount, 1);
-  const bottomPad = 12;
-  const height = Math.max(78, NODE_HEADER_H + maxPins * NODE_PIN_ROW_H + bottomPad);
+  const bottomPad = 14;
+  const height = Math.max(88, NODE_HEADER_H + maxPins * NODE_PIN_ROW_H + bottomPad);
 
   const longestIn = Math.max(
     0,
@@ -164,12 +164,13 @@ export function getNodeDimensions(spec: SchematicChipSpec | null): { width: numb
     0,
     ...(spec?.outputs.map((p) => p.name.length + (p.width > 1 ? 4 : 0)) ?? [3])
   );
-  const titleWidth = (spec?.name.length ?? 4) * 8.6 + (spec?.clocked ? 64 : 34);
-  const inBlockWidth = inCount > 0 ? 18 + longestIn * 7.5 + 40 : 18;
-  const outBlockWidth = outCount > 0 ? longestOut * 7.5 + 22 : 18;
+  const titleWidth = (spec?.name.length ?? 4) * 9.4 + (spec?.clocked ? 70 : 38);
+  // Left port pad (16) + input label + gap (8) + two 24px tie-off buttons with 4px gap (52)
+  const inBlockWidth = inCount > 0 ? 76 + longestIn * 8.6 : 18;
+  const outBlockWidth = outCount > 0 ? longestOut * 8.6 + 20 : 18;
   const width = Math.max(
-    186,
-    Math.min(368, Math.ceil(Math.max(titleWidth, inBlockWidth + 20 + outBlockWidth)))
+    220,
+    Math.min(440, Math.ceil(Math.max(titleWidth, inBlockWidth + 22 + outBlockWidth)))
   );
   return { width, height };
 }
