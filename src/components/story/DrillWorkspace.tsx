@@ -19,6 +19,7 @@ import {
   DrillDifficulty,
   DrillDomain,
   DrillFieldSpec,
+  DrillMode,
   DrillTablePart,
   HackLabDevPack,
   QuizDrill,
@@ -35,12 +36,20 @@ import {
 
 interface DrillWorkspaceProps {
   domain: DrillDomain;
+  mode?: DrillMode;
   pack: HackLabDevPack;
   drills: QuizDrill[];
   drillProgress: Record<string, StoredDrillProgress>;
   onSaveDrillProgress: (drillId: string, next: StoredDrillProgress) => Promise<void>;
   onOpenWritingLevel?: (levelId: string) => void;
 }
+
+interface SessionDrillDraftState {
+  selectedDrillId: string | null;
+  answersByDrill: Record<string, DrillAnswersMap>;
+}
+
+const sessionDraftCache = new Map<string, SessionDrillDraftState>();
 
 const HDL_CATEGORIES: Array<{ id: DrillCategory; label: string }> = [
   { id: 'truth-table', label: 'Truth Table' },
@@ -158,39 +167,67 @@ function createSolutionAnswers(drill: QuizDrill): DrillAnswersMap {
 
 export function DrillWorkspace({
   domain,
+  mode,
   pack,
   drills,
   drillProgress,
   onSaveDrillProgress,
   onOpenWritingLevel,
 }: DrillWorkspaceProps) {
+  const sessionKey = `${pack.packId}:${domain}:${mode ?? 'all'}`;
+  const cachedSession = sessionDraftCache.get(sessionKey);
+
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [categoryFilter, setCategoryFilter] = useState<'all' | DrillCategory>('all');
   const [difficultyFilter, setDifficultyFilter] = useState<'all' | DrillDifficulty>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'unsolved' | 'solved'>('all');
-  const [selectedDrillId, setSelectedDrillId] = useState<string | null>(() => drills[0]?.id ?? null);
+  const [selectedDrillId, setSelectedDrillId] = useState<string | null>(() => {
+    const cachedId = cachedSession?.selectedDrillId;
+    if (cachedId && drills.some((d) => d.id === cachedId)) return cachedId;
+    return drills[0]?.id ?? null;
+  });
 
-  const [answersByDrill, setAnswersByDrill] = useState<Record<string, DrillAnswersMap>>({});
+  const [answersByDrill, setAnswersByDrill] = useState<Record<string, DrillAnswersMap>>(
+    () => cachedSession?.answersByDrill ?? {}
+  );
   const [gradeResult, setGradeResult] = useState<DrillGradeResult | null>(null);
   const [showHint, setShowHint] = useState(false);
   const [solutionRevealed, setSolutionRevealed] = useState(false);
 
   const tableCellRefs = useRef<Map<string, HTMLElement>>(new Map());
   const categories = domain === 'hdl' ? HDL_CATEGORIES : ASM_CATEGORIES;
+  const presentCategories = useMemo(
+    () => categories.filter((cat) => drills.some((d) => d.category === cat.id)),
+    [categories, drills]
+  );
 
   const drillSignature = useMemo(() => drills.map((d) => d.id).join('|'), [drills]);
 
-  // Reset filters cleanly only when switching domain or loading a different drill set
+  // Hydrate or reset cleanly when switching domain, mode, or loaded drill set
   useEffect(() => {
+    const saved = sessionDraftCache.get(sessionKey);
+    const nextSelected =
+      saved?.selectedDrillId && drills.some((d) => d.id === saved.selectedDrillId)
+        ? saved.selectedDrillId
+        : drills[0]?.id ?? null;
     setCategoryFilter('all');
     setDifficultyFilter('all');
     setStatusFilter('all');
-    setSelectedDrillId(drills[0]?.id ?? null);
+    setSelectedDrillId(nextSelected);
+    setAnswersByDrill(saved?.answersByDrill ?? {});
     setGradeResult(null);
     setShowHint(false);
     setSolutionRevealed(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [domain, pack.packId, drillSignature]);
+  }, [sessionKey, drillSignature]);
+
+  // Keep session draft cache synchronized so switching Story Mode tabs preserves in-progress work
+  useEffect(() => {
+    sessionDraftCache.set(sessionKey, {
+      selectedDrillId,
+      answersByDrill,
+    });
+  }, [sessionKey, selectedDrillId, answersByDrill]);
 
   const filteredDrills = useMemo(() => {
     return drills.filter((d) => {
@@ -353,6 +390,13 @@ export function DrillWorkspace({
     }
   };
 
+  const modeHeading =
+    mode === 'trace'
+      ? `${domain.toUpperCase()} Trace Drills`
+      : mode === 'translate'
+        ? `${domain.toUpperCase()} Reverse & Quick Drills`
+        : `${domain.toUpperCase()} Trace & Translate`;
+
   if (drills.length === 0) {
     return (
       <div className="flex h-full items-center justify-center bg-slate-950 p-6">
@@ -360,13 +404,11 @@ export function DrillWorkspace({
           <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full border border-sky-500/30 bg-sky-500/10 text-sky-400">
             <BookOpen className="h-5 w-5" />
           </div>
-          <h2 className="text-base font-bold text-slate-100">
-            No {domain.toUpperCase()} Trace &amp; Translate Drills Loaded
-          </h2>
+          <h2 className="text-base font-bold text-slate-100">No {modeHeading} Loaded</h2>
           <p className="text-xs leading-relaxed text-slate-400">
             The currently loaded <code className="font-mono-code text-slate-200">.dev</code> pack
-            does not include {domain.toUpperCase()} Trace &amp; Translate drills yet. Import an
-            updated <code className="font-mono-code text-slate-200">.dev</code> pack in{' '}
+            does not include {modeHeading.toLowerCase()} yet. Import an updated{' '}
+            <code className="font-mono-code text-slate-200">.dev</code> pack in{' '}
             <strong className="text-slate-200">Settings</strong> to unlock interactive trace tables,
             Boolean equivalence checks, and exam drills.
           </p>
@@ -392,9 +434,7 @@ export function DrillWorkspace({
           <div className="space-y-2.5 border-b border-slate-800 p-3">
             <div className="flex items-center justify-between gap-2">
               <div>
-                <div className="text-xs font-bold text-slate-100">
-                  {domain.toUpperCase()} Trace &amp; Translate
-                </div>
+                <div className="text-xs font-bold text-slate-100">{modeHeading}</div>
                 <div className="text-[11px] text-slate-400">
                   Solved <span className={`font-mono-code font-semibold ${accentText}`}>{totalSolved}</span> /{' '}
                   {drills.length} ({solvedPct}%)
@@ -428,38 +468,39 @@ export function DrillWorkspace({
               />
             </div>
 
-            {/* Category Filter Pills */}
-            <div className="flex flex-wrap gap-1">
-              <button
-                type="button"
-                onClick={() => setCategoryFilter('all')}
-                className={`rounded-md border px-2 py-0.5 text-[10px] font-medium transition ${
-                  categoryFilter === 'all'
-                    ? accentActiveBtn
-                    : 'border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                All ({drills.length})
-              </button>
-              {categories.map((cat) => {
-                const count = drills.filter((d) => d.category === cat.id).length;
-                if (count === 0) return null;
-                return (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    onClick={() => setCategoryFilter(cat.id)}
-                    className={`rounded-md border px-2 py-0.5 text-[10px] font-medium transition ${
-                      categoryFilter === cat.id
-                        ? accentActiveBtn
-                        : 'border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {cat.label} ({count})
-                  </button>
-                );
-              })}
-            </div>
+            {/* Category Filter Pills (shown only when 2+ categories exist in the current drill set) */}
+            {presentCategories.length > 1 && (
+              <div className="flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  onClick={() => setCategoryFilter('all')}
+                  className={`rounded-md border px-2 py-0.5 text-[10px] font-medium transition ${
+                    categoryFilter === 'all'
+                      ? accentActiveBtn
+                      : 'border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  All ({drills.length})
+                </button>
+                {presentCategories.map((cat) => {
+                  const count = drills.filter((d) => d.category === cat.id).length;
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setCategoryFilter(cat.id)}
+                      className={`rounded-md border px-2 py-0.5 text-[10px] font-medium transition ${
+                        categoryFilter === cat.id
+                          ? accentActiveBtn
+                          : 'border-slate-800 bg-slate-950/70 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {cat.label} ({count})
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             {/* Difficulty + Status Filters */}
             <div className="flex items-center justify-between gap-1.5 text-[10px]">

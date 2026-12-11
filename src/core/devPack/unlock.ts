@@ -1,4 +1,4 @@
-import { PackGroup } from './schema';
+import { PackGroup, StoryTrack } from './schema';
 import { StoredLevelProgress } from './storage';
 
 export interface UnlockableLevel {
@@ -8,6 +8,7 @@ export interface UnlockableLevel {
   badge: string;
   sectionLabel?: string;
   unlockedByDefault?: boolean;
+  track?: StoryTrack;
 }
 
 export interface UnlockStatus {
@@ -33,11 +34,11 @@ export function isGroupUnlocked(
   if (!progressiveLock) return { unlocked: true };
   const idx = groups.findIndex((g) => g.id === groupId);
   if (idx <= 0) return { unlocked: true };
-  if (groups[idx]?.unlockedByDefault) return { unlocked: true };
+  if (groups[idx]?.unlockedByDefault || groups[idx]?.track === 'translate') return { unlocked: true };
 
   for (let i = 0; i < idx; i++) {
     const prevGroup = groups[i];
-    if (prevGroup.unlockedByDefault) continue;
+    if (prevGroup.unlockedByDefault || prevGroup.track === 'translate') continue;
     const prevLevels = levels.filter((l) => l.groupId === prevGroup.id);
     if (prevLevels.length === 0) continue;
 
@@ -87,10 +88,10 @@ export function isPackLevelUnlocked(
   progressiveLock: boolean
 ): UnlockStatus {
   if (!progressiveLock) return { unlocked: true };
-  if (level.unlockedByDefault) return { unlocked: true };
+  if (level.unlockedByDefault || level.track === 'translate') return { unlocked: true };
 
   const parentGroup = groups.find((g) => g.id === level.groupId);
-  if (parentGroup?.unlockedByDefault) return { unlocked: true };
+  if (parentGroup?.unlockedByDefault || parentGroup?.track === 'translate') return { unlocked: true };
 
   const grpStatus = isGroupUnlocked(level.groupId, groups, levels, progress, progressiveLock);
   if (!grpStatus.unlocked) return grpStatus;

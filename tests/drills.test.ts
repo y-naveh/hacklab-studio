@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { decodeDevPack, encodeDevPack } from '../src/core/devPack/codec';
 import {
+  DrillCategory,
+  getDrillMode,
+  getLevelTrack,
   HackLabDevPack,
   mergeDevPacks,
   QuizDrill,
@@ -538,5 +541,105 @@ describe('.dev Pack Drills, unlockedByDefault & Drill Progress Backup', () => {
     expect(legacyReplace.ok).toBe(true);
     state = await loadStoredPackState();
     expect(Object.keys(state.drillProgress)).toHaveLength(0);
+  });
+
+  it('infers drill mode via getDrillMode() with explicit overrides and category fallback', () => {
+    const base = makeSyntheticHdlDrill();
+    const traceCats: DrillCategory[] = [
+      'truth-table',
+      'clock-trace',
+      'analysis',
+      'exec-trace',
+      'what-if',
+      'symbols-binary',
+    ];
+    for (const cat of traceCats) {
+      expect(getDrillMode({ ...base, category: cat, mode: undefined })).toBe('trace');
+    }
+    expect(getDrillMode({ ...base, category: 'boolean-hdl', mode: undefined })).toBe('translate');
+    expect(getDrillMode({ ...base, category: 'pseudocode-asm', mode: undefined })).toBe('translate');
+
+    // Explicit mode overrides category default
+    expect(getDrillMode({ ...base, category: 'truth-table', mode: 'translate' })).toBe('translate');
+    expect(getDrillMode({ ...base, category: 'boolean-hdl', mode: 'trace' })).toBe('trace');
+  });
+
+  it('round-trips track, pseudocode, and drill mode in .dev packs and unlocks translate levels automatically', async () => {
+    const base = makePackWithDrills();
+    const packWithTranslate: HackLabDevPack = {
+      ...base,
+      hdl: {
+        ...base.hdl!,
+        groups: [
+          ...base.hdl!.groups,
+          { id: 'g-translate', title: 'Spec Translation', track: 'translate' },
+        ],
+        levels: [
+          ...base.hdl!.levels,
+          {
+            ...base.hdl!.levels[0],
+            id: 'hdl-tr-1',
+            number: 10,
+            groupId: 'g-translate',
+            chipName: 'SynthTranslate',
+            title: 'Synthetic Translate Gate',
+            track: 'translate',
+            pseudocode: 'out = (!a & b) | (a & c)',
+          },
+          {
+            ...base.hdl!.levels[0],
+            id: 'hdl-tr-2',
+            number: 11,
+            groupId: 'g-translate',
+            chipName: 'SynthTranslateTwo',
+            title: 'Inherited Translate Gate',
+            pseudocode: 'out = a ^ b',
+          },
+        ],
+      },
+      hdlDrills: [
+        { ...makeSyntheticHdlDrill(), mode: 'translate' },
+        { ...makeSyntheticHdlDrill(), id: 'synth-trace-1', category: 'clock-trace', mode: 'trace' },
+      ],
+    };
+
+    const encoded = await encodeDevPack(packWithTranslate);
+    const decoded = await decodeDevPack(encoded);
+    expect(decoded.ok).toBe(true);
+
+    const hdl = decoded.pack!.hdl!;
+    const tr1 = hdl.levels.find((l) => l.id === 'hdl-tr-1')!;
+    const tr2 = hdl.levels.find((l) => l.id === 'hdl-tr-2')!;
+    const wr1 = hdl.levels.find((l) => l.id === 'hdl-1')!;
+
+    expect(tr1.track).toBe('translate');
+    expect(tr1.pseudocode).toBe('out = (!a & b) | (a & c)');
+    expect(getLevelTrack(tr1, hdl.groups)).toBe('translate');
+    expect(getLevelTrack(tr2, hdl.groups)).toBe('translate'); // inherited from parent group
+    expect(getLevelTrack(wr1, hdl.groups)).toBe('writing');
+
+    expect(decoded.pack!.hdlDrills?.[0].mode).toBe('translate');
+    expect(decoded.pack!.hdlDrills?.[1].mode).toBe('trace');
+
+    // Translate group and its levels are immediately playable even when progressiveLock is ON
+    expect(isGroupUnlocked('g-translate', hdl.groups, hdl.levels, {}, true).unlocked).toBe(true);
+    expect(isPackLevelUnlocked(tr1, hdl.groups, hdl.levels, {}, true).unlocked).toBe(true);
+    expect(isPackLevelUnlocked(tr2, hdl.groups, hdl.levels, {}, true).unlocked).toBe(true);
+
+    // Invalid track or drill mode rejected by validator
+    const badTrack = {
+      ...packWithTranslate,
+      hdl: {
+        ...packWithTranslate.hdl!,
+        groups: [{ ...packWithTranslate.hdl!.groups[0], track: 'invalid-track' }],
+      },
+    };
+    expect(validateDevPack(badTrack).ok).toBe(false);
+
+    const badMode = {
+      ...packWithTranslate,
+      hdlDrills: [{ ...makeSyntheticHdlDrill(), mode: 'invalid-mode' }],
+    };
+    expect(validateDevPack(badMode).ok).toBe(false);
   });
 });

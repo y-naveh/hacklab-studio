@@ -19,6 +19,9 @@ export interface PackUiConfig {
   correctnessBase?: number;
 }
 
+export type StoryTrack = 'writing' | 'translate';
+export type DrillMode = 'trace' | 'translate';
+
 export interface PackGroup {
   id: string;
   title: string;
@@ -32,7 +35,12 @@ export interface PackGroup {
   unlockRequireCore?: boolean;
   /** Optional flag making this group (and its levels) immediately playable even under Progressive Unlock. */
   unlockedByDefault?: boolean;
+  /** Optional track classification ('writing' by default, or 'translate' for dedicated translation practice). */
+  track?: StoryTrack;
 }
+
+export type StoryHdlGroup = PackGroup;
+export type StoryAsmGroup = PackGroup;
 
 export interface SerializedHdlLevel {
   id: string;
@@ -56,6 +64,8 @@ export interface SerializedHdlLevel {
   romPresets?: RomPreset[];
   exportFilename?: string;
   unlockedByDefault?: boolean;
+  track?: StoryTrack;
+  pseudocode?: string;
   targets: {
     parGates: number;
     optimalGates: number;
@@ -103,6 +113,8 @@ export interface SerializedAsmLevel {
   defaultRamJump?: number;
   exportFilename?: string;
   unlockedByDefault?: boolean;
+  track?: StoryTrack;
+  pseudocode?: string;
   targets: {
     parSize: number;
     optimalSize: number;
@@ -197,6 +209,7 @@ export interface QuizDrill {
   domain: DrillDomain;
   title: string;
   category: DrillCategory;
+  mode?: DrillMode;
   difficulty: DrillDifficulty;
   prompt: string;
   codeBlock?: DrillCodeBlock;
@@ -204,6 +217,35 @@ export interface QuizDrill {
   hint?: string;
   explanation: string;
   relatedWritingLevelId?: string;
+}
+
+/**
+ * Resolves a drill's display mode ('trace' vs 'translate'), preferring explicit `drill.mode`
+ * and falling back cleanly by category for backwards compatibility.
+ */
+export function getDrillMode(drill: QuizDrill): DrillMode {
+  if (drill.mode === 'trace' || drill.mode === 'translate') {
+    return drill.mode;
+  }
+  if (drill.category === 'boolean-hdl' || drill.category === 'pseudocode-asm') {
+    return 'translate';
+  }
+  return 'trace';
+}
+
+/**
+ * Resolves a Story level's track ('writing' vs 'translate'), checking the level first,
+ * then its parent group, and defaulting to 'writing' for backwards compatibility.
+ */
+export function getLevelTrack(
+  level: { track?: StoryTrack; groupId: string },
+  groups: PackGroup[]
+): StoryTrack {
+  if (level.track === 'translate' || level.track === 'writing') {
+    return level.track;
+  }
+  const grp = groups.find((g) => g.id === level.groupId);
+  return grp?.track === 'translate' ? 'translate' : 'writing';
 }
 
 export interface HackLabDevPack {
@@ -255,6 +297,8 @@ const VALID_FIELD_VALIDATORS = new Set<string>([
   'text-exact',
 ]);
 const VALID_CODE_LANGUAGES = new Set<string>(['hdl', 'asm', 'pseudo']);
+const VALID_STORY_TRACKS = new Set<string>(['writing', 'translate']);
+const VALID_DRILL_MODES = new Set<string>(['trace', 'translate']);
 
 function validateDrills(
   raw: unknown,
@@ -287,6 +331,9 @@ function validateDrills(
     if (!isNonEmptyString(d.title)) errors.push(`${p}.title is required.`);
     if (typeof d.category !== 'string' || !VALID_DRILL_CATEGORIES.has(d.category)) {
       errors.push(`${p}.category '${String(d.category)}' is invalid.`);
+    }
+    if (d.mode !== undefined && (typeof d.mode !== 'string' || !VALID_DRILL_MODES.has(d.mode))) {
+      errors.push(`${p}.mode '${String(d.mode)}' must be 'trace' or 'translate'.`);
     }
     if (typeof d.difficulty !== 'string' || !VALID_DRILL_DIFFICULTIES.has(d.difficulty)) {
       errors.push(`${p}.difficulty must be basic, exam, or tricky.`);
@@ -402,6 +449,9 @@ function validateGroups(raw: unknown, prefix: string, errors: string[]): Set<str
     if (g.exportLevelIds !== undefined && !Array.isArray(g.exportLevelIds)) {
       errors.push(`${prefix}.groups[${i}].exportLevelIds must be an array of level IDs.`);
     }
+    if (g.track !== undefined && (typeof g.track !== 'string' || !VALID_STORY_TRACKS.has(g.track))) {
+      errors.push(`${prefix}.groups[${i}].track must be 'writing' or 'translate'.`);
+    }
   }
   return ids;
 }
@@ -492,6 +542,15 @@ export function validateDevPack(raw: unknown): PackValidationResult {
           if (!isNonEmptyString(lvl.chipName)) errors.push(`${p}.chipName is required.`);
           if (!isNonEmptyString(lvl.title)) errors.push(`${p}.title is required.`);
           if (typeof lvl.description !== 'string') errors.push(`${p}.description must be a string.`);
+          if (lvl.pseudocode !== undefined && typeof lvl.pseudocode !== 'string') {
+            errors.push(`${p}.pseudocode must be a string.`);
+          }
+          if (
+            lvl.track !== undefined &&
+            (typeof lvl.track !== 'string' || !VALID_STORY_TRACKS.has(lvl.track))
+          ) {
+            errors.push(`${p}.track must be 'writing' or 'translate'.`);
+          }
           if (typeof lvl.starterCode !== 'string') errors.push(`${p}.starterCode must be a string.`);
           if (!Array.isArray(lvl.inputs)) errors.push(`${p}.inputs must be an array.`);
           if (!Array.isArray(lvl.outputs)) errors.push(`${p}.outputs must be an array.`);
@@ -557,6 +616,15 @@ export function validateDevPack(raw: unknown): PackValidationResult {
           }
           if (!isNonEmptyString(lvl.title)) errors.push(`${p}.title is required.`);
           if (typeof lvl.description !== 'string') errors.push(`${p}.description must be a string.`);
+          if (lvl.pseudocode !== undefined && typeof lvl.pseudocode !== 'string') {
+            errors.push(`${p}.pseudocode must be a string.`);
+          }
+          if (
+            lvl.track !== undefined &&
+            (typeof lvl.track !== 'string' || !VALID_STORY_TRACKS.has(lvl.track))
+          ) {
+            errors.push(`${p}.track must be 'writing' or 'translate'.`);
+          }
           if (typeof lvl.starterCode !== 'string') errors.push(`${p}.starterCode must be a string.`);
           if (!Array.isArray(lvl.hints)) errors.push(`${p}.hints must be an array.`);
           if (!isRecord(lvl.targets)) {

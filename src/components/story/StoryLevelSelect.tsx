@@ -1,11 +1,13 @@
-import { Archive, CheckCircle2, Lock, Unlock } from 'lucide-react';
-import { useState } from 'react';
+import { Archive, CheckCircle2, Lock, Search, Unlock, X } from 'lucide-react';
+import { useMemo, useState } from 'react';
 import { buildGroupExportZip, triggerBlobDownload } from '../../core/devPack/exportZip';
 import {
+  getLevelTrack,
   HackLabDevPack,
   PackGroup,
   SerializedAsmLevel,
   SerializedHdlLevel,
+  StoryTrack,
 } from '../../core/devPack/schema';
 import { StoredLevelProgress } from '../../core/devPack/storage';
 import { isGroupUnlocked, isPackLevelUnlocked } from '../../core/devPack/unlock';
@@ -18,6 +20,7 @@ interface StoryLevelSelectProps {
   progressiveLock: boolean;
   onToggleProgressiveLock: (next: boolean) => void;
   onSelectLevel: (levelId: string) => void;
+  track?: StoryTrack;
 }
 
 const ACCENT_MAP: Record<string, { border: string; badge: string; bar: string; heading: string }> = {
@@ -84,31 +87,86 @@ export function StoryLevelSelect({
   progressiveLock,
   onToggleProgressiveLock,
   onSelectLevel,
+  track = 'writing',
 }: StoryLevelSelectProps) {
   const [exportingGroupId, setExportingGroupId] = useState<string | null>(null);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
 
   const section = domain === 'hdl' ? pack.hdl : pack.asm;
-  if (!section) {
+  const allGroups: PackGroup[] = section?.groups ?? [];
+  const allLevels: Array<SerializedHdlLevel | SerializedAsmLevel> = section?.levels ?? [];
+
+  const trackLevels = useMemo(
+    () => allLevels.filter((l) => getLevelTrack(l, allGroups) === track),
+    [allLevels, allGroups, track]
+  );
+
+  const trackGroups = useMemo(() => {
+    const groupIdsWithLevels = new Set(trackLevels.map((l) => l.groupId));
+    return allGroups.filter((g) => groupIdsWithLevels.has(g.id));
+  }, [allGroups, trackLevels]);
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const visibleLevels = useMemo(() => {
+    if (!normalizedQuery) return trackLevels;
+    return trackLevels.filter((lvl) => {
+      const hay = [
+        String(lvl.number),
+        `#${String(lvl.number).padStart(2, '0')}`,
+        lvl.title,
+        lvl.badge,
+        lvl.description,
+        'chipName' in lvl ? lvl.chipName : '',
+        'summary' in lvl && lvl.summary ? lvl.summary : '',
+        'subtitle' in lvl && lvl.subtitle ? lvl.subtitle : '',
+        'tags' in lvl && lvl.tags ? lvl.tags.join(' ') : '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(normalizedQuery);
+    });
+  }, [trackLevels, normalizedQuery]);
+
+  if (!section || trackLevels.length === 0) {
     return (
       <div className="flex h-full items-center justify-center p-8 text-sm text-slate-400">
-        The loaded pack does not include {domain.toUpperCase()} levels. Import an additional{' '}
-        <code className="mx-1 font-mono-code text-slate-200">.dev</code> pack in Settings to add
-        them.
+        {track === 'translate' ? (
+          <span>
+            The loaded pack does not include {domain.toUpperCase()} code translation levels yet.
+            Import an updated <code className="mx-1 font-mono-code text-slate-200">.dev</code> pack
+            in Settings to add them.
+          </span>
+        ) : (
+          <span>
+            The loaded pack does not include {domain.toUpperCase()} levels. Import an additional{' '}
+            <code className="mx-1 font-mono-code text-slate-200">.dev</code> pack in Settings to add
+            them.
+          </span>
+        )}
       </div>
     );
   }
 
-  const groups: PackGroup[] = section.groups;
-  const levels: Array<SerializedHdlLevel | SerializedAsmLevel> = section.levels;
-  const totalSolved = levels.filter((l) => progress[l.id]?.solved).length;
+  const totalSolved = trackLevels.filter((l) => progress[l.id]?.solved).length;
+  const solvedPct = Math.round((totalSolved / Math.max(1, trackLevels.length)) * 100);
+  const effectiveLock = track === 'translate' ? false : progressiveLock;
+
+  const headerTitle =
+    track === 'translate'
+      ? domain === 'asm'
+        ? 'Pseudocode → Hack Assembly Translation'
+        : 'Spec & Boolean → HDL Translation'
+      : allLevels.length === trackLevels.length
+        ? section.tabLabel || `${pack.ui.modeLabel} — ${domain.toUpperCase()}`
+        : `${pack.ui.modeLabel} — ${domain.toUpperCase()} Writing (${trackLevels.length} Levels)`;
 
   const handleGroupExport = async (group: PackGroup) => {
     setExportingGroupId(group.id);
     try {
       const res = await buildGroupExportZip(
         group,
-        levels,
+        allLevels,
         progress,
         domain === 'hdl' ? '.hdl' : '.asm'
       );
@@ -127,17 +185,37 @@ export function StoryLevelSelect({
         {/* Header Summary */}
         <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
           <div>
-            <h1 className="text-lg font-bold text-slate-100">
-              {section.tabLabel || `${pack.ui.modeLabel} — ${domain.toUpperCase()}`}
-            </h1>
+            <h1 className="text-lg font-bold text-slate-100">{headerTitle}</h1>
             <p className="text-xs text-slate-400">
-              {totalSolved} / {levels.length} levels solved (
-              {Math.round((totalSolved / Math.max(1, levels.length)) * 100)}%)
+              {totalSolved} / {trackLevels.length}{' '}
+              {track === 'translate' ? 'translation challenges' : 'levels'} solved ({solvedPct}%)
+              {track === 'translate' ? ' · All challenges unlocked for direct practice' : ''}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {pack.ui.allowCampaignLockToggle && (
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search challenges..."
+                className="w-44 rounded-lg border border-slate-700 bg-slate-950 py-1.5 pr-7 pl-8 text-xs text-slate-200 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none sm:w-56"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear search"
+                  className="absolute top-1/2 right-2 -translate-y-1/2 text-slate-500 hover:text-slate-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            {track !== 'translate' && pack.ui.allowCampaignLockToggle && (
               <button
                 type="button"
                 onClick={() => onToggleProgressiveLock(!progressiveLock)}
@@ -167,13 +245,30 @@ export function StoryLevelSelect({
           </div>
         )}
 
+        {visibleLevels.length === 0 && (
+          <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-6 text-center text-xs text-slate-400">
+            No challenges match &ldquo;{searchQuery}&rdquo;.
+          </div>
+        )}
+
         {/* Dynamic Pack Groups */}
-        {groups.map((group) => {
-          const groupLevels = levels
+        {trackGroups.map((group) => {
+          const allGroupLevels = trackLevels
             .filter((l) => l.groupId === group.id)
             .sort((a, b) => a.number - b.number);
-          const groupSolved = groupLevels.filter((l) => progress[l.id]?.solved).length;
-          const grpUnlock = isGroupUnlocked(group.id, groups, levels, progress, progressiveLock);
+          const groupLevels = visibleLevels
+            .filter((l) => l.groupId === group.id)
+            .sort((a, b) => a.number - b.number);
+          if (groupLevels.length === 0) return null;
+
+          const groupSolved = allGroupLevels.filter((l) => progress[l.id]?.solved).length;
+          const grpUnlock = isGroupUnlocked(
+            group.id,
+            trackGroups,
+            trackLevels,
+            progress,
+            effectiveLock
+          );
           const style = ACCENT_MAP[group.color ?? 'emerald'] ?? ACCENT_MAP.emerald;
 
           return (
@@ -186,7 +281,7 @@ export function StoryLevelSelect({
                   <div className="flex items-center gap-2">
                     <h2 className={`text-sm font-bold ${style.heading}`}>{group.title}</h2>
                     <span className="rounded-full bg-slate-800 px-2 py-0.5 font-mono-code text-[11px] text-slate-300">
-                      {groupSolved}/{groupLevels.length}
+                      {groupSolved}/{allGroupLevels.length}
                     </span>
                     {!grpUnlock.unlocked && (
                       <span className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-400">
@@ -216,7 +311,7 @@ export function StoryLevelSelect({
                 <div
                   className={`h-full transition-all ${style.bar}`}
                   style={{
-                    width: `${Math.round((groupSolved / Math.max(1, groupLevels.length)) * 100)}%`,
+                    width: `${Math.round((groupSolved / Math.max(1, allGroupLevels.length)) * 100)}%`,
                   }}
                 />
               </div>
@@ -224,7 +319,13 @@ export function StoryLevelSelect({
               <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                 {groupLevels.map((lvl) => {
                   const prog = progress[lvl.id];
-                  const unlock = isPackLevelUnlocked(lvl, groups, levels, progress, progressiveLock);
+                  const unlock = isPackLevelUnlocked(
+                    lvl,
+                    trackGroups,
+                    trackLevels,
+                    progress,
+                    effectiveLock
+                  );
                   const subtitle =
                     'summary' in lvl && lvl.summary
                       ? lvl.summary

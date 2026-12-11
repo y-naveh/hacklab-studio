@@ -364,6 +364,31 @@ export function StoryAsmWorkspace({
           <div className="min-h-0 flex-1 overflow-y-auto">
             {rightTab === 'brief' && (
               <div className="space-y-4 p-4 text-xs leading-relaxed text-slate-300">
+                {level.pseudocode && level.pseudocode.trim().length > 0 && (
+                  <div className="overflow-hidden rounded-lg border border-sky-500/40 bg-slate-950 shadow-xs">
+                    <div className="flex items-center justify-between border-b border-sky-500/25 bg-sky-500/10 px-3 py-1.5 text-[11px]">
+                      <span className="font-semibold text-sky-200">Pseudocode to Translate</span>
+                      <span className="rounded bg-sky-500/20 px-1.5 py-0.5 font-mono-code text-[10px] font-semibold text-sky-300 uppercase">
+                        PSEUDO
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto p-3 font-mono-code text-xs leading-relaxed">
+                      <table className="w-full border-collapse">
+                        <tbody>
+                          {level.pseudocode.split(/\r?\n/).map((line, i) => (
+                            <tr key={i} className="hover:bg-slate-900/50">
+                              <td className="w-7 pr-3 text-right align-top text-[11px] text-slate-600 select-none">
+                                {i + 1}
+                              </td>
+                              <td className="whitespace-pre text-slate-100">{line || ' '}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
                 <p className="whitespace-pre-line text-sm text-slate-200">{level.description}</p>
 
                 {level.contract && (

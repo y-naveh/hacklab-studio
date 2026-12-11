@@ -1,6 +1,10 @@
 import { Download, HardDriveDownload, Package, Settings, Trash2, Upload, X } from 'lucide-react';
 import { useRef, useState } from 'react';
-import { HackLabDevPack } from '../../core/devPack/schema';
+import {
+  getDrillMode,
+  getLevelTrack,
+  HackLabDevPack,
+} from '../../core/devPack/schema';
 import { NumberFormat } from '../../core/hdl/types';
 
 export interface StudioSettings {
@@ -263,21 +267,49 @@ export function SettingsModal({
               </div>
             )}
 
-            {loadedPack && (
+            {loadedPack && (() => {
+              const hdlGroups = loadedPack.hdl?.groups ?? [];
+              const asmGroups = loadedPack.asm?.groups ?? [];
+              const hdlLevels = loadedPack.hdl?.levels ?? [];
+              const asmLevels = loadedPack.asm?.levels ?? [];
+              const hdlDrills = loadedPack.hdlDrills ?? [];
+              const asmDrills = loadedPack.asmDrills ?? [];
+
+              const hdlWriting = hdlLevels.filter((l) => getLevelTrack(l, hdlGroups) !== 'translate').length;
+              const hdlTranslateCode = hdlLevels.filter((l) => getLevelTrack(l, hdlGroups) === 'translate').length;
+              const hdlTraceDrills = hdlDrills.filter((d) => getDrillMode(d) === 'trace').length;
+              const hdlQuickDrills = hdlDrills.filter((d) => getDrillMode(d) === 'translate').length;
+
+              const asmWriting = asmLevels.filter((l) => getLevelTrack(l, asmGroups) !== 'translate').length;
+              const asmTranslateCode = asmLevels.filter((l) => getLevelTrack(l, asmGroups) === 'translate').length;
+              const asmTraceDrills = asmDrills.filter((d) => getDrillMode(d) === 'trace').length;
+              const asmQuickDrills = asmDrills.filter((d) => getDrillMode(d) === 'translate').length;
+
+              return (
               <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3.5">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold text-slate-200">{loadedPack.ui.modeLabel}</span>
                   <span className="font-mono-code text-slate-400">{loadedPack.packId}</span>
                 </div>
-                <div className="flex flex-wrap gap-3 text-xs text-slate-400">
-                  <span>HDL Levels: {loadedPack.hdl?.levels.length ?? 0}</span>
-                  <span>ASM Levels: {loadedPack.asm?.levels.length ?? 0}</span>
-                  {(loadedPack.hdlDrills?.length ?? 0) > 0 && (
-                    <span>HDL Drills: {loadedPack.hdlDrills?.length}</span>
-                  )}
-                  {(loadedPack.asmDrills?.length ?? 0) > 0 && (
-                    <span>ASM Drills: {loadedPack.asmDrills?.length}</span>
-                  )}
+                <div className="grid gap-2 text-[11px] sm:grid-cols-2">
+                  <div className="space-y-1 rounded border border-slate-800/90 bg-slate-900/50 px-2.5 py-2">
+                    <div className="font-semibold text-emerald-300">HDL Content</div>
+                    <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-slate-400">
+                      <span>Writing: <strong className="text-slate-200">{hdlWriting}</strong></span>
+                      <span>Translate Code: <strong className="text-slate-200">{hdlTranslateCode}</strong></span>
+                      <span>Trace Drills: <strong className="text-slate-200">{hdlTraceDrills}</strong></span>
+                      <span>Quick Drills: <strong className="text-slate-200">{hdlQuickDrills}</strong></span>
+                    </div>
+                  </div>
+                  <div className="space-y-1 rounded border border-slate-800/90 bg-slate-900/50 px-2.5 py-2">
+                    <div className="font-semibold text-sky-300">ASM Content</div>
+                    <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-slate-400">
+                      <span>Writing: <strong className="text-slate-200">{asmWriting}</strong></span>
+                      <span>Translate Code: <strong className="text-slate-200">{asmTranslateCode}</strong></span>
+                      <span>Trace Drills: <strong className="text-slate-200">{asmTraceDrills}</strong></span>
+                      <span>Quick Drills: <strong className="text-slate-200">{asmQuickDrills}</strong></span>
+                    </div>
+                  </div>
                 </div>
 
                 {loadedPack.ui.allowCampaignLockToggle && (
@@ -315,7 +347,8 @@ export function SettingsModal({
                   </button>
                 </div>
               </div>
-            )}
+              );
+            })()}
           </section>
 
           {/* Local Progress Backup & Restore (JSON) */}
